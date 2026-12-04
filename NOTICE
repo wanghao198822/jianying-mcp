@@ -1,0 +1,47 @@
+jianying-mcp (Experimental Beta / 实验室测试版)
+Copyright 2026 jianying-mcp Contributors
+
+1. Primary Project License (MPL-2.0)
+------------------------------------
+The Python MCP server (`src/jianying_mcp/`, including packaged data under
+`src/jianying_mcp/data/`), execution report engine, tests (`tests/`), and
+project documentation (`README*.md`, `docs/`) are distributed under the terms
+of the Mozilla Public License Version 2.0 (see `LICENSE` or
+https://mozilla.org/MPL/2.0/).
+
+Summary of rights and obligations under MPL-2.0:
+  - Commercial use, private internal use, modification, and distribution are permitted.
+  - Purely internal/private use and internal modifications not distributed externally do not
+    trigger source disclosure obligations.
+  - When distributing Covered Software externally — whether modified or unmodified, in
+    Source Code Form (Section 3.1) or Executable Form (Section 3.2) — Covered Software
+    source files MUST be made available under MPL-2.0 while preserving original copyright,
+    attribution, and license notices. Separate files in a Larger Work may keep compatible terms.
+  - Reference upstream attribution and exact Apache License 2.0 terms in `native/LICENSE-APACHE-2.0`.
+
+2. Upstream & Native Patch Attribution (Apache License, Version 2.0)
+--------------------------------------------------------------------
+This project includes native macOS Accessibility patches derived from the
+upstream `agent-desktop` project:
+
+  - Upstream project: vercel-labs/agent-desktop
+  - Repository: https://github.com/vercel-labs/agent-desktop
+  - Base commit: b0b7277bea09b770ef9d1fb45aad667bc432cd57 (v1.3.1)
+  - Upstream License: Apache License, Version 2.0
+    Full copy bundled at `native/LICENSE-APACHE-2.0`
+    (also at https://www.apache.org/licenses/LICENSE-2.0)
+
+The guarded macOS Accessibility patches under `native/`
+(`agent-desktop-v1.3.1-*.patch`) and build helper `native/build_native.py`
+extend upstream `agent-desktop` v1.3.1 (`b0b7277`) with guarded Accessibility
+observation, press, page-scroll, discovery, stdio-bridge, and lease-hook
+capabilities, remaining licensed under Apache License, Version 2.0 cleanly
+compatible with the MPL-2.0 server layer.
+
+3. Independent Project Disclaimer
+---------------------------------
+Jianying Pro / VideoFusion-macOS (com.lemon.lvpro) is a trademark of its
+respective owner. This open-source MCP server is an independent experimental
+third-party integration layer and is not affiliated with, authorized by, or
+endorsed by ByteDance. No proprietary binaries, decrypted draft secrets, or
+built-in proprietary assets are included in this repository.

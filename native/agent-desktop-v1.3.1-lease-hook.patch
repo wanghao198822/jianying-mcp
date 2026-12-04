@@ -1,0 +1,569 @@
+diff --git a/crates/core/src/commands/execute_by_ref.rs b/crates/core/src/commands/execute_by_ref.rs
+index 4fd2a58..ab08f24 100644
+--- a/crates/core/src/commands/execute_by_ref.rs
++++ b/crates/core/src/commands/execute_by_ref.rs
+@@ -7,8 +7,14 @@ use crate::{
+     commands::helpers::{RefArgs, execute_ref_action_with_context, normalize_action_timeout_ms},
+     context::CommandContext,
+ };
++use crate::ref_action::{
++    dispatch_resolved_landing_with_guard, ref_action_context::RefActionContext,
++    ref_action_wait_context::RefActionWaitContext,
++};
+ use serde_json::Value;
+ 
++pub use crate::ref_action::GuardedTextObservation;
++
+ /// Config struct bundling the caller-supplied inputs to `execute_with_timeout`,
+ /// keeping it within the 5-parameter limit (mirrors the `RefArgs`/
+ /// `ActionRequest` config-struct pattern used elsewhere in this module).
+@@ -61,6 +67,63 @@ pub fn execute_with_timeout(
+     )
+ }
+ 
++/// Perform one headless text write on a window-scoped snapshot ref. The hook
++/// runs after strict re-identification and actionability, immediately before
++/// semantic dispatch, while the same interaction lease is still held.
++///
++/// The hook must be read-only, respect the supplied deadline, and return an
++/// error if the re-observed target, foreground or business state do not match.
++/// It must not acquire another interaction lease or use an independent CLI
++/// action. The lease serializes this tool's callers; the OS, user and target
++/// application may still change state independently of it.
++pub fn execute_guarded_text(
++    ref_id: &str,
++    action: Action,
++    adapter: &dyn PlatformAdapter,
++    context: &CommandContext,
++    check: impl for<'a> Fn(GuardedTextObservation<'a>) -> Result<(), crate::AdapterError>,
++) -> Result<crate::ActionResult, AppError> {
++    let valid_action = match &action {
++        Action::SetValue(value) => !value.is_empty() && !value.contains('\0'),
++        Action::Clear => true,
++        _ => false,
++    };
++    if !valid_action {
++        return Err(AppError::invalid_input("Expected a guarded text set-value or clear"));
++    }
++    let entry = crate::commands::helpers::load_ref_entry(ref_id, context)?;
++    if entry.identity.role != "textfield"
++        || entry.source.source_surface != crate::SnapshotSurface::Window
++        || entry.source.source_window_id.as_deref().is_none_or(str::is_empty)
++    {
++        return Err(AppError::invalid_input("Guard requires a window-scoped textfield ref"));
++    }
++    if crate::refs::ref_identity::element_token(&entry).is_none() {
++        return Err(crate::AdapterError::stale_ref_because(
++            "Guard requires a retained native element token",
++        )
++        .unsent()
++        .into());
++    }
++    let lease = adapter.acquire_interaction_lease(crate::Deadline::standard()?)?;
++    let target = RefActionContext::new(
++        RefActionWaitContext {
++            adapter,
++            entry: &entry,
++            ref_id,
++            context,
++        },
++        lease.deadline(),
++    );
++    dispatch_resolved_landing_with_guard(
++        target,
++        ActionRequest::headless(action),
++        &lease,
++        Some(&check),
++    )
++    .map(|(result, _)| result)
++}
++
+ #[cfg(test)]
+ #[path = "execute_by_ref_tests.rs"]
+ mod tests;
+diff --git a/crates/core/src/commands/execute_by_ref_tests.rs b/crates/core/src/commands/execute_by_ref_tests.rs
+index 8ae5d3d..f40a3a6 100644
+--- a/crates/core/src/commands/execute_by_ref_tests.rs
++++ b/crates/core/src/commands/execute_by_ref_tests.rs
+@@ -10,9 +10,15 @@ use crate::{
+     refs::{RefEntry, RefMap},
+ };
+ use std::sync::Mutex;
+-use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++
++const TEXT_TOKEN: &str = "axtok1:deadbeef";
+ 
+ fn snapshot_with_ref(role: &str, available_actions: &[&str]) -> String {
++    snapshot_with_token(role, available_actions, None)
++}
++
++fn snapshot_with_token(role: &str, available_actions: &[&str], token: Option<&str>) -> String {
+     let mut refmap = RefMap::new();
+     let bounds = crate::Rect {
+         x: 1.0,
+@@ -26,7 +32,7 @@ fn snapshot_with_ref(role: &str, available_actions: &[&str]) -> String {
+             process_instance: Some("test-instance".into()),
+         },
+         identity: crate::RefEntryIdentity {
+-            retained_object: None,
++            retained_object: token.map(str::to_owned),
+             role: role.into(),
+             name: Some("Target".into()),
+             value: None,
+@@ -118,48 +124,149 @@ impl SystemOps for StaleThenOkAdapter {
+ 
+ struct PolicyCaptureAdapter {
+     captured: Mutex<Option<ActionRequest>>,
++    foreground_reads: AtomicU32,
++    foreground_changes: bool,
++    native_changed: AtomicBool,
+ }
+ 
+ impl PolicyCaptureAdapter {
+     fn new() -> Self {
+         Self {
+             captured: Mutex::new(None),
++            foreground_reads: AtomicU32::new(0),
++            foreground_changes: false,
++            native_changed: AtomicBool::new(false),
+         }
+     }
+ }
+ 
+ impl ObservationOps for PolicyCaptureAdapter {
++    fn list_apps(&self, _deadline: crate::Deadline) -> Result<Vec<crate::AppInfo>, AdapterError> {
++        Ok(vec![crate::AppInfo {
++            name: "Test".into(),
++            pid: crate::ProcessId::new(1),
++            process_instance: Some("test-instance".into()),
++            bundle_id: Some("example.test".into()),
++            presentation: None,
++        }])
++    }
++
++    fn focused_app(&self, _deadline: crate::Deadline) -> Result<Option<crate::AppInfo>, AdapterError> {
++        let read_count = self.foreground_reads.fetch_add(1, Ordering::SeqCst);
++        let pid = if self.foreground_changes && read_count > 0 { 3 } else { 2 };
++        Ok(Some(crate::AppInfo {
++            name: "Foreground Fixture".into(),
++            pid: crate::ProcessId::new(pid),
++            process_instance: Some(format!("foreground-{pid}")),
++            bundle_id: Some("example.foreground".into()),
++            presentation: None,
++        }))
++    }
++
+     fn resolve_element_strict(
+         &self,
+-        _entry: &RefEntry,
++        entry: &RefEntry,
+         _deadline: crate::Deadline,
+     ) -> Result<NativeHandle, AdapterError> {
+-        Ok(NativeHandle::null())
++        Ok(match entry.identity.retained_object.as_ref() {
++            Some(token) => NativeHandle::new(token.clone()),
++            None => NativeHandle::null(),
++        })
+     }
+ 
+-    crate::adapter::complete_live_observation!(
+-        "textfield",
+-        "Target",
+-        [
+-            crate::actions::capability::CLICK,
+-            crate::actions::capability::PRESS_KEY,
+-            crate::actions::capability::SET_VALUE
+-        ],
+-        adapter => crate::ElementState {
+-            role: "textfield".into(),
+-            states: Vec::new(),
+-            value: adapter.captured.lock().unwrap().as_ref().and_then(|request| {
+-                match &request.action {
++    fn get_live_element(
++        &self,
++        handle: &NativeHandle,
++        _deadline: crate::Deadline,
++    ) -> Result<crate::LiveElement, AdapterError> {
++        let mut identity = crate::adapter::live_identity("Target");
++        if let Some(token) = handle.downcast_ref::<String>() {
++            let token = if self.native_changed.load(Ordering::SeqCst) {
++                "axtok1:f00d".into()
++            } else {
++                token.clone()
++            };
++            identity.identifiers = identity.identifiers.with_retained_object(token);
++        }
++        Ok(crate::LiveElement {
++            identity,
++            state: crate::ElementState {
++                role: "textfield".into(),
++                states: Vec::new(),
++                value: self.captured.lock().unwrap().as_ref().and_then(|request| match &request.action {
+                     Action::SetValue(value) => Some(value.clone()),
+                     _ => None,
++                }),
++                enabled: Some(true),
++                hidden: Some(false),
++                offscreen: Some(false),
++            },
++            states_complete: true,
++            bounds: Some(crate::Rect { x: 1.0, y: 1.0, width: 20.0, height: 20.0 }),
++            available_actions: vec![
++                crate::actions::capability::CLICK.into(),
++                crate::actions::capability::PRESS_KEY.into(),
++                crate::actions::capability::SET_VALUE.into(),
++            ],
++        })
++    }
++
++    fn get_live_state(
++        &self,
++        handle: &NativeHandle,
++        deadline: crate::Deadline,
++    ) -> Result<Option<crate::ElementState>, AdapterError> {
++        Ok(Some(self.get_live_element(handle, deadline)?.state))
++    }
++
++    fn get_element_bounds(
++        &self,
++        handle: &NativeHandle,
++        deadline: crate::Deadline,
++    ) -> Result<Option<crate::Rect>, AdapterError> {
++        Ok(self.get_live_element(handle, deadline)?.bounds)
++    }
++
++    fn get_live_actions(
++        &self,
++        handle: &NativeHandle,
++        deadline: crate::Deadline,
++    ) -> Result<Option<Vec<String>>, AdapterError> {
++        Ok(Some(self.get_live_element(handle, deadline)?.available_actions))
++    }
++
++    fn hit_test(
++        &self,
++        _handle: &NativeHandle,
++        _point: crate::Point,
++        _deadline: crate::Deadline,
++    ) -> Result<crate::adapter::hit_test::HitTestResult, AdapterError> {
++        Ok(crate::adapter::hit_test::HitTestResult::ReachesTarget)
++    }
++
++    fn observe_tree(
++        &self,
++        root: crate::locator::live_locator::ObservationRoot<'_>,
++        _request: &crate::locator::live_locator::ObservationRequest,
++    ) -> Result<crate::locator::live_locator::ObservedTree, AdapterError> {
++        let is_window = matches!(&root, crate::locator::live_locator::ObservationRoot::Window(_));
++        let mut observed = crate::adapter::saved_ref_tree_nodes(
++            root,
++            &[("button", Some("Target"), None), ("textfield", Some("Target"), None)],
++        )?;
++        if is_window {
++            for node in &mut observed.nodes {
++                if node.evidence.role.known().map(String::as_str) == Some("textfield") {
++                    node.evidence.identifiers = node.evidence.identifiers.clone()
++                        .with_retained_object(TEXT_TOKEN.into());
+                 }
+-            }),
+-            enabled: Some(true),
+-            hidden: Some(false),
+-            offscreen: Some(false),
++            }
+         }
+-    );
+-    crate::adapter::saved_ref_scope!(nodes: &[("button", Some("Target"), None), ("textfield", Some("Target"), None)]);
++        Ok(observed)
++    }
++
++    crate::adapter::saved_ref_scope!(@inventory);
++    crate::adapter::saved_ref_anchor!();
+ }
+ 
+ impl ActionOps for PolicyCaptureAdapter {
+@@ -257,3 +364,83 @@ fn effective_policy_honors_caller_policy_above_action_base() {
+     assert!(policy.allow_focus_steal);
+     assert!(policy.allow_cursor_move);
+ }
++
++
++#[test]
++fn guarded_text_refusal_never_dispatches() {
++    let _guard = HomeGuard::new();
++    let snapshot_id = snapshot_with_token("textfield", &["SetValue"], Some(TEXT_TOKEN));
++    let ref_id = format!("@{snapshot_id}:e1");
++    let adapter = PolicyCaptureAdapter::new();
++    let error = execute_guarded_text(
++        &ref_id,
++        Action::SetValue("value".into()),
++        &adapter,
++        &CommandContext::default(),
++        |observation| {
++            assert_eq!(observation.ref_id, ref_id);
++            assert_eq!(observation.source_snapshot_id, snapshot_id);
++            assert_eq!(observation.window.id, "w-1");
++            assert_eq!(observation.app.pid, crate::ProcessId::new(1));
++            assert_eq!(observation.foreground.pid, crate::ProcessId::new(2));
++            assert!(observation.tree.children.iter().any(|node| {
++                node.role == "textfield" && node.ref_id.as_deref() == Some(ref_id.as_str())
++            }));
++            assert!(adapter.captured.lock().unwrap().is_none());
++            Err(AdapterError::policy_denied("test guard refused dispatch"))
++        },
++    ).unwrap_err();
++    assert_eq!(error.code(), "POLICY_DENIED");
++    assert!(adapter.captured.lock().unwrap().is_none());
++}
++
++#[test]
++fn guarded_text_checks_foreground_after_the_callback_and_stays_headless() {
++    let _guard = HomeGuard::new();
++    let snapshot_id = snapshot_with_token("textfield", &["SetValue"], Some(TEXT_TOKEN));
++    let ref_id = format!("@{snapshot_id}:e1");
++    let mut adapter = PolicyCaptureAdapter::new();
++    adapter.foreground_changes = true;
++    let error = execute_guarded_text(
++        &ref_id,
++        Action::SetValue("value".into()),
++        &adapter,
++        &CommandContext::default(),
++        |_| Ok(()),
++    ).unwrap_err();
++    assert_eq!(error.code(), "STALE_REF");
++    assert!(adapter.captured.lock().unwrap().is_none());
++
++    adapter.foreground_changes = false;
++    execute_guarded_text(
++        &ref_id,
++        Action::SetValue("value".into()),
++        &adapter,
++        &CommandContext::default(),
++        |_| Ok(()),
++    ).unwrap();
++    assert_eq!(
++        adapter.captured.lock().unwrap().as_ref().unwrap().policy,
++        InteractionPolicy::headless(),
++    );
++}
++
++
++#[test]
++fn guarded_text_does_not_dispatch_to_a_replacement_with_the_same_name() {
++    let _guard = HomeGuard::new();
++    let snapshot_id = snapshot_with_token("textfield", &["SetValue"], Some(TEXT_TOKEN));
++    let adapter = PolicyCaptureAdapter::new();
++    let error = execute_guarded_text(
++        &format!("@{snapshot_id}:e1"),
++        Action::SetValue("value".into()),
++        &adapter,
++        &CommandContext::default(),
++        |_| {
++            adapter.native_changed.store(true, Ordering::SeqCst);
++            Ok(())
++        },
++    ).unwrap_err();
++    assert_eq!(error.code(), "STALE_REF");
++    assert!(adapter.captured.lock().unwrap().is_none());
++}
+diff --git a/crates/core/src/ref_action/mod.rs b/crates/core/src/ref_action/mod.rs
+index b7e50e0..9d59eae 100644
+--- a/crates/core/src/ref_action/mod.rs
++++ b/crates/core/src/ref_action/mod.rs
+@@ -4,7 +4,10 @@ use crate::adapter::{NativeHandle, PlatformAdapter};
+ use crate::context::CommandContext;
+ use crate::ref_action::ref_action_context::RefActionContext;
+ use crate::ref_action::ref_action_wait_support::{after_scroll, trace_scroll_error};
+-use crate::refs::{RefEntry, resolve_saved_ref::resolve_saved_ref};
++use crate::refs::{
++    RefEntry,
++    resolve_saved_ref::{observe_saved_ref, resolve_saved_ref},
++};
+ use crate::{AdapterError, AppError, actionability};
+ use serde_json::json;
+ 
+@@ -63,11 +66,37 @@ pub(crate) fn preflight_resolved(
+     Ok(ref_action_actionability::preflight_from_report(&report))
+ }
+ 
++/// The source ref's window, tree and foreground, observed again under the
++/// interaction lease. Only the re-identified source element receives the
++/// original qualified ref in `tree`; this read creates no new snapshot ID.
++pub struct GuardedTextObservation<'a> {
++    pub ref_id: &'a str,
++    pub source_snapshot_id: String,
++    pub action: &'a crate::Action,
++    pub window: &'a crate::WindowInfo,
++    pub app: &'a crate::AppInfo,
++    pub foreground: &'a crate::AppInfo,
++    pub tree: crate::AccessibilityNode,
++    pub deadline: crate::Deadline,
++}
++
++pub(crate) type BeforeTextDispatch<'a> =
++    dyn for<'read> Fn(GuardedTextObservation<'read>) -> Result<(), AdapterError> + 'a;
++
+ /// Dispatches the action and also returns the handle it landed on.
+ pub(crate) fn dispatch_resolved_landing(
++    target: RefActionContext<'_>,
++    request: ActionRequest,
++    lease: &crate::InteractionLease,
++) -> Result<(ActionResult, NativeHandle), AppError> {
++    dispatch_resolved_landing_with_guard(target, request, lease, None)
++}
++
++pub(crate) fn dispatch_resolved_landing_with_guard(
+     target: RefActionContext<'_>,
+     mut request: ActionRequest,
+     lease: &crate::InteractionLease,
++    guard: Option<&BeforeTextDispatch<'_>>,
+ ) -> Result<(ActionResult, NativeHandle), AppError> {
+     let process_instance = target
+         .entry
+@@ -92,9 +121,11 @@ pub(crate) fn dispatch_resolved_landing(
+         Ok(preflight) => preflight,
+         Err(error) => {
+             let error = mark_pre_dispatch_resolution_failure(into_adapter_error(error));
+-            if !crate::ref_action::ref_action_wait_evidence::should_scroll_after_preflight(
+-                &request, &error,
+-            ) {
++            if guard.is_some()
++                || !crate::ref_action::ref_action_wait_evidence::should_scroll_after_preflight(
++                    &request, &error,
++                )
++            {
+                 return Err(error.into());
+             }
+             let recovered = match target
+@@ -134,6 +165,11 @@ pub(crate) fn dispatch_resolved_landing(
+     request = request
+         .with_verified_point(preflight.verified_point.clone())
+         .with_expected_process(expected_process.clone());
++    if let Some(guard) = guard {
++        verify_guarded_text(target, &handle, &request.action, lease, guard)?;
++        let result = crate::execute_verified_action(target.adapter, &handle, request, lease)?;
++        return Ok((result, handle));
++    }
+     let final_target = ResolvedRefAction::new(target, &handle);
+     final_target.context.trace_lazy(
+         "action.dispatch.start",
+@@ -171,6 +207,119 @@ pub(crate) fn dispatch_resolved_landing(
+     Ok((result, handle))
+ }
+ 
++fn verify_guarded_text(
++    target: RefActionContext<'_>,
++    handle: &NativeHandle,
++    action: &crate::Action,
++    lease: &crate::InteractionLease,
++    guard: &BeforeTextDispatch<'_>,
++) -> Result<(), AppError> {
++    let (source_snapshot_id, _) = crate::refs::ref_token::resolve_ref_target(target.ref_id)?;
++    let token = crate::refs::ref_identity::element_token(target.entry).ok_or_else(|| {
++        AdapterError::stale_ref_because("Guard requires a retained native element token").unsent()
++    })?;
++    let (window, mut observed, index) =
++        observe_saved_ref(target.adapter, target.entry, target.deadline, Some(lease), false)
++            .map_err(AdapterError::unsent)?;
++    if !observed.is_exhaustive()
++        || target.entry.source.source_window_id.as_deref() != Some(window.id.as_str())
++        || window.process_instance != target.entry.process.process_instance
++    {
++        return Err(AdapterError::stale_ref_because("Guard requires a complete original-window observation")
++            .unsent()
++            .into());
++    }
++    let app = crate::system::app_lookup::resolve_app_owning(&window, target.adapter, target.deadline)?;
++    // A stable selector alone cannot prove that the preflight handle still
++    // names the node in the repeated observation.
++    let node = &mut observed.nodes[index];
++    if node.evidence.identifiers.retained_object() != Some(token) {
++        return Err(guarded_handle_changed().into());
++    }
++    require_guarded_handle(target, handle, token)?;
++    node.ref_id = Some(target.ref_id.to_owned());
++    let tree = observed
++        .into_accessibility_tree()
++        .map_err(AdapterError::unsent)?;
++    let foreground = guarded_foreground(target)?;
++    guard(GuardedTextObservation {
++        ref_id: target.ref_id,
++        source_snapshot_id,
++        action,
++        window: &window,
++        app: &app,
++        foreground: &foreground,
++        tree,
++        deadline: target.deadline,
++    })
++    .map_err(AdapterError::unsent)?;
++
++    let current_window = target
++        .adapter
++        .resolve_window_strict(&window, target.deadline)
++        .map_err(AdapterError::unsent)?;
++    if current_window.id != window.id
++        || current_window.pid != window.pid
++        || current_window.process_instance != window.process_instance
++        || current_window.bounds != window.bounds
++    {
++        return Err(AdapterError::stale_ref_because("Window changed while checking the text guard")
++            .unsent()
++            .into());
++    }
++    require_guarded_handle(target, handle, token)?;
++    let current_foreground = guarded_foreground(target)?;
++    if current_foreground.pid != foreground.pid
++        || current_foreground.process_instance != foreground.process_instance
++    {
++        return Err(AdapterError::stale_ref_because("Foreground changed while checking the text guard")
++            .unsent()
++            .into());
++    }
++    target
++        .deadline
++        .ensure_remaining()
++        .map_err(AdapterError::unsent)?;
++    Ok(())
++}
++
++fn require_guarded_handle(
++    target: RefActionContext<'_>,
++    handle: &NativeHandle,
++    token: &str,
++) -> Result<(), AdapterError> {
++    let live = target
++        .adapter
++        .get_live_element(handle, target.deadline)
++        .map_err(AdapterError::unsent)?;
++    if live.identity.identifiers.retained_object() != Some(token)
++        || live.state.role != "textfield"
++        || live.state.enabled == Some(false)
++        || live.state.hidden == Some(true)
++        || live.state.offscreen == Some(true)
++        || !live.available_actions.iter().any(|action| action == crate::actions::capability::SET_VALUE)
++    {
++        return Err(guarded_handle_changed());
++    }
++    Ok(())
++}
++
++fn guarded_handle_changed() -> AdapterError {
++    AdapterError::stale_ref_because("Native text handle no longer matches the guarded observation")
++        .unsent()
++}
++
++fn guarded_foreground(target: RefActionContext<'_>) -> Result<crate::AppInfo, AdapterError> {
++    target
++        .adapter
++        .focused_app(target.deadline)
++        .map_err(AdapterError::unsent)?
++        .filter(|app| app.process_instance.as_deref().is_some_and(|instance| !instance.is_empty()))
++        .ok_or_else(|| {
++            AdapterError::stale_ref_because("Guard requires a current foreground process").unsent()
++        })
++}
++
+ /// An action that opens a sheet, menu, or alert leaves the caller staring at a
+ /// success envelope with no hint that the application is now waiting on a
+ /// dialog. Reporting the overlays saves a round of window archaeology. Purely

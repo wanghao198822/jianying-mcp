@@ -1,0 +1,836 @@
+diff --git a/crates/core/src/commands/execute_by_ref.rs b/crates/core/src/commands/execute_by_ref.rs
+index 676e5a2..214c4f2 100644
+--- a/crates/core/src/commands/execute_by_ref.rs
++++ b/crates/core/src/commands/execute_by_ref.rs
+@@ -96,8 +96,11 @@ pub fn execute_guarded_text(
+     if entry.identity.role != "textfield"
+         || entry.source.source_surface != crate::SnapshotSurface::Window
+         || entry.source.source_window_id.as_deref().is_none_or(str::is_empty)
++        || entry.source.renderer_accessibility_forced
+     {
+-        return Err(AppError::invalid_input("Guard requires a window-scoped textfield ref"));
++        return Err(AppError::invalid_input(
++            "Guard requires a native window-scoped textfield ref without renderer activation",
++        ));
+     }
+     if crate::refs::ref_identity::element_token(&entry).is_none() {
+         return Err(crate::AdapterError::stale_ref_because(
+diff --git a/crates/core/src/commands/execute_by_ref_tests.rs b/crates/core/src/commands/execute_by_ref_tests.rs
+index f40a3a6..aa9fa09 100644
+--- a/crates/core/src/commands/execute_by_ref_tests.rs
++++ b/crates/core/src/commands/execute_by_ref_tests.rs
+@@ -126,6 +126,7 @@ struct PolicyCaptureAdapter {
+     captured: Mutex<Option<ActionRequest>>,
+     foreground_reads: AtomicU32,
+     foreground_changes: bool,
++    renderer_required: bool,
+     native_changed: AtomicBool,
+ }
+ 
+@@ -135,6 +136,7 @@ impl PolicyCaptureAdapter {
+             captured: Mutex::new(None),
+             foreground_reads: AtomicU32::new(0),
+             foreground_changes: false,
++            renderer_required: false,
+             native_changed: AtomicBool::new(false),
+         }
+     }
+@@ -250,6 +252,9 @@ impl ObservationOps for PolicyCaptureAdapter {
+         _request: &crate::locator::live_locator::ObservationRequest,
+     ) -> Result<crate::locator::live_locator::ObservedTree, AdapterError> {
+         let is_window = matches!(&root, crate::locator::live_locator::ObservationRoot::Window(_));
++        if is_window && self.renderer_required {
++            return Err(AdapterError::renderer_accessibility_activation_required("Fixture renderer"));
++        }
+         let mut observed = crate::adapter::saved_ref_tree_nodes(
+             root,
+             &[("button", Some("Target"), None), ("textfield", Some("Target"), None)],
+@@ -286,6 +291,14 @@ impl InputOps for PolicyCaptureAdapter {}
+ impl SystemOps for PolicyCaptureAdapter {
+     crate::adapter::guarded_interaction_lease!();
+     crate::adapter::exact_window_focus!();
++
++    fn activate_renderer_accessibility(
++        &self,
++        _: crate::ProcessIdentity,
++        _: &crate::InteractionLease,
++    ) -> Result<(), AdapterError> {
++        panic!("the guarded write must refuse renderer activation")
++    }
+ }
+ 
+ /// `execute_with_timeout` must run `normalize_action_timeout_ms` on the raw
+@@ -366,6 +379,26 @@ fn effective_policy_honors_caller_policy_above_action_base() {
+ }
+ 
+ 
++#[test]
++fn guarded_text_renderer_activation_requirement_is_unsent() {
++    let _guard = HomeGuard::new();
++    let snapshot_id = snapshot_with_token("textfield", &["SetValue"], Some(TEXT_TOKEN));
++    let mut adapter = PolicyCaptureAdapter::new();
++    adapter.renderer_required = true;
++    let err = execute_guarded_text(
++        &format!("@{snapshot_id}:e1"),
++        Action::Clear,
++        &adapter,
++        &CommandContext::default(),
++        |_| panic!("the checker must not see an unobserved window"),
++    )
++    .unwrap_err();
++    assert_eq!(err.code(), "ACTION_NOT_SUPPORTED");
++    assert!(matches!(err, AppError::Adapter(error)
++        if error.disposition == crate::DeliverySemantics::not_delivered()));
++    assert!(adapter.captured.lock().unwrap().is_none());
++}
++
+ #[test]
+ fn guarded_text_refusal_never_dispatches() {
+     let _guard = HomeGuard::new();
+diff --git a/crates/core/src/commands/guarded_observe.rs b/crates/core/src/commands/guarded_observe.rs
+new file mode 100644
+index 0000000..0066070
+--- /dev/null
++++ b/crates/core/src/commands/guarded_observe.rs
+@@ -0,0 +1,144 @@
++use crate::{
++    AdapterError, AppError, AppInfo, CommandContext, Deadline, ErrorCode, PlatformAdapter, Rect,
++    SnapshotSurface, TreeOptions, WindowInfo,
++    commands::snapshot::format_snapshot_fields,
++    snapshot::{self, SnapshotResult},
++    system::app_lookup::resolve_app_owning,
++};
++use serde_json::{Value, json};
++
++/// Observe a window without focusing it, applying renderer workarounds, or
++/// taking screenshots. Persist normal snapshot refs only after the guarded
++/// read succeeds. The checks bracket this observation, and a subsequent
++/// action must still verify its target immediately before dispatch.
++pub fn execute(
++    window_id: &str,
++    adapter: &dyn PlatformAdapter,
++    context: &CommandContext,
++) -> Result<Value, AppError> {
++    let observation = observe(window_id, adapter, Deadline::after(10_000)?)?;
++    let result = snapshot::persist_snapshot(observation.snapshot, context)?;
++    let data = format_snapshot_fields(&result, None, None)?;
++    Ok(json!({
++        "application": observation.application,
++        "window": observation.window,
++        "foreground": observation.foreground,
++        "snapshot": data,
++        "screenshot_calls": 0,
++    }))
++}
++
++struct Observation {
++    application: AppInfo,
++    window: WindowInfo,
++    foreground: AppInfo,
++    snapshot: SnapshotResult,
++}
++
++fn observe(
++    window_id: &str,
++    adapter: &dyn PlatformAdapter,
++    deadline: Deadline,
++) -> Result<Observation, AppError> {
++    adapter.check_surface_support(SnapshotSurface::Window)?;
++    let foreground = read_foreground(adapter, deadline)?;
++    let candidate = snapshot::resolve_window(adapter, None, Some(window_id), deadline)?;
++    let window = adapter.resolve_window_strict(&candidate, deadline)?;
++    if window.id != window_id || !same_window_owner(&candidate, &window) {
++        return Err(stale("Resolved window does not match the requested process and window"));
++    }
++    let bounds = eligible_window_bounds(&window)?;
++    let application = read_application(&window, adapter, deadline)?;
++
++    let opts = TreeOptions {
++        max_depth: crate::refs::resolve_saved_ref::WHOLE_WINDOW_DEPTH,
++        include_bounds: true,
++        ..TreeOptions::default()
++    };
++    let snapshot = snapshot::build_read_only_window(adapter, &opts, window.clone(), deadline)?;
++    if !snapshot.complete
++        || snapshot.tree.role != "window"
++        || snapshot.tree.presentation.bounds != Some(bounds)
++    {
++        return Err(stale("Window snapshot does not match the complete target window frame"));
++    }
++
++    let latest_window = adapter.resolve_window_strict(&window, deadline)?;
++    if !same_window(&window, &latest_window) {
++        return Err(stale("Window identity or state changed during guarded observation"));
++    }
++    let latest_application = read_application(&latest_window, adapter, deadline)?;
++    if !same_app(&application, &latest_application) {
++        return Err(stale("Application identity changed during guarded observation"));
++    }
++    let latest_foreground = read_foreground(adapter, deadline)?;
++    if !same_app(&foreground, &latest_foreground) {
++        return Err(stale("Foreground identity changed during guarded observation"));
++    }
++    deadline.ensure_remaining()?;
++    Ok(Observation { application, window, foreground, snapshot })
++}
++
++fn eligible_window_bounds(window: &WindowInfo) -> Result<Rect, AppError> {
++    if !window.state.accessible || window.state.visible != Some(true)
++        || window.state.minimized != Some(false)
++    {
++        return Err(stale("Guarded observation requires an accessible, visible, non-minimized window"));
++    }
++    window.bounds
++        .filter(|rect| rect.validate().is_ok() && rect.width > 0.0 && rect.height > 0.0)
++        .ok_or_else(|| stale("Guarded observation requires proven window bounds"))
++}
++
++fn read_application(
++    window: &WindowInfo,
++    adapter: &dyn PlatformAdapter,
++    deadline: Deadline,
++) -> Result<AppInfo, AppError> {
++    let app = resolve_app_owning(window, adapter, deadline)?;
++    if app.name != window.app || app.pid.get() == 0
++        || app.bundle_id.as_deref().is_none_or(str::is_empty)
++    {
++        return Err(stale("Window owner lacks complete application identity"));
++    }
++    Ok(app)
++}
++
++fn read_foreground(
++    adapter: &dyn PlatformAdapter,
++    deadline: Deadline,
++) -> Result<AppInfo, AppError> {
++    adapter.focused_app(deadline)?
++        .filter(|app| app.pid.get() > 0
++            && app.process_instance.as_deref().is_some_and(|instance| !instance.is_empty()))
++        .ok_or_else(|| stale("Guarded observation requires a known foreground process instance"))
++}
++
++fn same_window_owner(before: &WindowInfo, after: &WindowInfo) -> bool {
++    before.id == after.id
++        && before.pid == after.pid
++        && before.process_instance == after.process_instance
++        && before.app == after.app
++}
++
++fn same_window(before: &WindowInfo, after: &WindowInfo) -> bool {
++    same_window_owner(before, after)
++        && before.title == after.title
++        && before.bounds == after.bounds
++        && before.state == after.state
++}
++
++fn same_app(before: &AppInfo, after: &AppInfo) -> bool {
++    before.pid == after.pid
++        && before.process_instance == after.process_instance
++        && before.name == after.name
++        && before.bundle_id == after.bundle_id
++}
++
++fn stale(message: &str) -> AppError {
++    AdapterError::new(ErrorCode::StaleRef, message).unsent().into()
++}
++
++#[cfg(test)]
++#[path = "guarded_observe_tests.rs"]
++mod tests;
+diff --git a/crates/core/src/commands/guarded_observe_tests.rs b/crates/core/src/commands/guarded_observe_tests.rs
+new file mode 100644
+index 0000000..4171a39
+--- /dev/null
++++ b/crates/core/src/commands/guarded_observe_tests.rs
+@@ -0,0 +1,188 @@
++use super::*;
++use crate::{
++    ActionOps, InputOps, InteractionLease, ObservationOps, ObservationRequest, ObservationRoot,
++    ObservedTree, ProcessId, ProcessIdentity, SystemOps, WindowFilter, WindowState,
++    adapter::{minimal_accessibility_node, observed_tree},
++    refs::{refs_store::RefStore, refs_test_support::HomeGuard},
++};
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Fault {
++    None,
++    FrontInstance,
++    WindowFrame,
++    WindowInstance,
++    TargetBundle,
++    RootFrame,
++    DepthOmission,
++    NeedsRenderer,
++}
++
++struct Fixture {
++    fault: Fault,
++    foreground_reads: AtomicUsize,
++    window_reads: AtomicUsize,
++    application_reads: AtomicUsize,
++}
++
++impl Fixture {
++    fn new(fault: Fault) -> Self {
++        Self {
++            fault,
++            foreground_reads: AtomicUsize::new(0),
++            window_reads: AtomicUsize::new(0),
++            application_reads: AtomicUsize::new(0),
++        }
++    }
++}
++
++fn app(name: &str, pid: u32, bundle: &str, instance: &str) -> AppInfo {
++    AppInfo {
++        name: name.into(),
++        pid: ProcessId::new(pid),
++        bundle_id: Some(bundle.into()),
++        process_instance: Some(instance.into()),
++        presentation: None,
++    }
++}
++
++fn window() -> WindowInfo {
++    WindowInfo {
++        id: "w-7".into(),
++        title: "Fixture Window".into(),
++        app: "Fixture".into(),
++        pid: ProcessId::new(10),
++        process_instance: Some("target-a".into()),
++        bounds: Some(Rect { x: 3.0, y: 4.0, width: 100.0, height: 80.0 }),
++        state: WindowState {
++            accessible: true,
++            is_focused: false,
++            visible: Some(true),
++            minimized: Some(false),
++        },
++    }
++}
++
++impl ObservationOps for Fixture {
++    fn focused_app(&self, _: Deadline) -> Result<Option<AppInfo>, AdapterError> {
++        let read = self.foreground_reads.fetch_add(1, Ordering::Relaxed);
++        let instance = if read == 1 && self.fault == Fault::FrontInstance { "front-b" } else { "front-a" };
++        Ok(Some(app("Front", 11, "example.front", instance)))
++    }
++
++    fn list_windows(&self, _: &WindowFilter, _: Deadline) -> Result<Vec<WindowInfo>, AdapterError> {
++        Ok(vec![window()])
++    }
++
++    fn list_apps(&self, _: Deadline) -> Result<Vec<AppInfo>, AdapterError> {
++        let read = self.application_reads.fetch_add(1, Ordering::Relaxed);
++        let bundle = if read == 1 && self.fault == Fault::TargetBundle { "example.other" } else { "example.fixture" };
++        Ok(vec![app("Fixture", 10, bundle, "target-a")])
++    }
++
++    fn observe_tree(
++        &self,
++        root: ObservationRoot<'_>,
++        request: &ObservationRequest,
++    ) -> Result<ObservedTree, AdapterError> {
++        let ObservationRoot::Window(window) = root else {
++            panic!("observe only the named native window");
++        };
++        assert_eq!(window.id, "w-7");
++        assert_eq!(request.max_logical_depth, 50);
++        assert!(!request.observation_mode.force_renderer_accessibility);
++        if self.fault == Fault::NeedsRenderer {
++            return Err(AdapterError::renderer_accessibility_activation_required("Fixture renderer"));
++        }
++        let mut node = minimal_accessibility_node("window", &window.title);
++        node.presentation.bounds = window.bounds;
++        if self.fault == Fault::RootFrame {
++            node.presentation.bounds.as_mut().unwrap().x += 1.0;
++        }
++        let mut field = minimal_accessibility_node("textfield", "Search");
++        field.presentation.available_actions.push("SetValue".into());
++        field.presentation.bounds = Some(Rect { x: 10.0, y: 10.0, width: 30.0, height: 20.0 });
++        field.identity.retained_object = Some("axtok1:fixture-search".into());
++        if self.fault == Fault::DepthOmission {
++            field.children_count = Some(1);
++        }
++        node.children.push(field);
++        observed_tree(&root, node)
++    }
++}
++
++impl ActionOps for Fixture {}
++impl InputOps for Fixture {}
++
++impl SystemOps for Fixture {
++    fn supported_surfaces(&self) -> Vec<SnapshotSurface> {
++        vec![SnapshotSurface::Window]
++    }
++
++    fn resolve_window_strict(&self, window: &WindowInfo, _: Deadline) -> Result<WindowInfo, AdapterError> {
++        let mut window = window.clone();
++        if self.window_reads.fetch_add(1, Ordering::Relaxed) == 1 {
++            match self.fault {
++                Fault::WindowFrame => window.bounds.as_mut().unwrap().x += 1.0,
++                Fault::WindowInstance => window.process_instance = Some("target-b".into()),
++                _ => {}
++            }
++        }
++        Ok(window)
++    }
++
++    fn activate_renderer_accessibility(&self, _: ProcessIdentity, _: &InteractionLease) -> Result<(), AdapterError> {
++        panic!("guarded observation must not activate renderer accessibility")
++    }
++
++    fn acquire_interaction_lease(&self, _: Deadline) -> Result<InteractionLease, AdapterError> {
++        panic!("guarded observation must not enter the interaction pipeline")
++    }
++}
++
++#[test]
++fn persists_standard_snapshot_and_joins_real_identity_only_after_rechecks() {
++    let _home = HomeGuard::new();
++    let context = CommandContext::default();
++    let adapter = Fixture::new(Fault::None);
++    let result = execute("w-7", &adapter, &context).unwrap();
++    assert_eq!(adapter.foreground_reads.load(Ordering::Relaxed), 2);
++    assert_eq!(adapter.window_reads.load(Ordering::Relaxed), 2);
++    assert_eq!(adapter.application_reads.load(Ordering::Relaxed), 2);
++    assert_eq!(result["window"]["pid"], json!(10));
++    assert_eq!(result["window"]["process_instance"], "target-a");
++    assert_eq!(result["application"]["bundle_id"], "example.fixture");
++    assert_eq!(result["foreground"]["pid"], json!(11));
++    assert_eq!(result["foreground"]["process_instance"], "front-a");
++    assert_eq!(result["snapshot"]["window"]["id"], "w-7");
++    assert_eq!(result["snapshot"]["complete"], json!(true));
++    assert_eq!(result["snapshot"]["tree"]["bounds"], result["window"]["bounds"]);
++    assert_eq!(result["screenshot_calls"], json!(0));
++    let id = result["snapshot"]["snapshot_id"].as_str().unwrap();
++    let child = result["snapshot"]["tree"]["children"][0]["ref_id"].as_str().unwrap();
++    assert!(child.starts_with(&format!("@{id}:e")));
++    let store = RefStore::for_session(None).unwrap();
++    assert_eq!(store.latest_snapshot_id().unwrap().as_deref(), Some(id));
++    assert!(!store.load_snapshot(id).unwrap().is_empty());
++}
++
++#[test]
++fn rejects_drift_incomplete_tree_and_renderer_activation_without_saving_refs() {
++    let _home = HomeGuard::new();
++    let context = CommandContext::default();
++    let store = RefStore::for_session(None).unwrap();
++    for (fault, error_code) in [
++        (Fault::FrontInstance, "STALE_REF"),
++        (Fault::WindowFrame, "STALE_REF"),
++        (Fault::WindowInstance, "STALE_REF"),
++        (Fault::TargetBundle, "STALE_REF"),
++        (Fault::RootFrame, "STALE_REF"),
++        (Fault::DepthOmission, "ACTION_FAILED"),
++        (Fault::NeedsRenderer, "ACTION_NOT_SUPPORTED"),
++    ] {
++        let error = execute("w-7", &Fixture::new(fault), &context).unwrap_err();
++        assert_eq!(error.code(), error_code);
++        assert!(store.latest_snapshot_id().unwrap().is_none());
++    }
++}
+diff --git a/crates/core/src/commands/mod.rs b/crates/core/src/commands/mod.rs
+index 5e12115..1f4c637 100644
+--- a/crates/core/src/commands/mod.rs
++++ b/crates/core/src/commands/mod.rs
+@@ -19,6 +19,7 @@ pub mod find;
+ pub mod focus;
+ pub mod focus_window;
+ pub mod get;
++pub mod guarded_observe;
+ pub mod guarded_text_stdio;
+ pub mod helpers;
+ pub mod hover;
+diff --git a/crates/core/src/ref_action/mod.rs b/crates/core/src/ref_action/mod.rs
+index 9d59eae..1365aa5 100644
+--- a/crates/core/src/ref_action/mod.rs
++++ b/crates/core/src/ref_action/mod.rs
+@@ -6,7 +6,7 @@ use crate::ref_action::ref_action_context::RefActionContext;
+ use crate::ref_action::ref_action_wait_support::{after_scroll, trace_scroll_error};
+ use crate::refs::{
+     RefEntry,
+-    resolve_saved_ref::{observe_saved_ref, resolve_saved_ref},
++    resolve_saved_ref::{observe_saved_window_ref_read_only, resolve_saved_ref},
+ };
+ use crate::{AdapterError, AppError, actionability};
+ use serde_json::json;
+@@ -106,7 +106,16 @@ pub(crate) fn dispatch_resolved_landing_with_guard(
+         .filter(|instance| !instance.is_empty())
+         .ok_or_else(|| AdapterError::stale_ref_because("target process instance is unavailable"))?;
+     let expected_process = crate::ProcessIdentity::new(target.entry.process.pid, process_instance);
+-    let mut handle = resolve_saved_ref(target.adapter, target.entry, target.deadline, Some(lease))
++    let resolution = if guard.is_some() {
++        // Never enter the normal tokenless resolver: it may enable a renderer.
++        if crate::refs::ref_identity::element_token(target.entry).is_none() {
++            return Err(guarded_handle_changed().into());
++        }
++        target.adapter.resolve_element_strict(target.entry, target.deadline)
++    } else {
++        resolve_saved_ref(target.adapter, target.entry, target.deadline, Some(lease))
++    };
++    let mut handle = resolution
+         .map_err(mark_pre_dispatch_resolution_failure)
+         .inspect_err(|error| {
+             crate::ref_action::ref_action_wait_support::trace_resolve_error(
+@@ -166,7 +175,7 @@ pub(crate) fn dispatch_resolved_landing_with_guard(
+         .with_verified_point(preflight.verified_point.clone())
+         .with_expected_process(expected_process.clone());
+     if let Some(guard) = guard {
+-        verify_guarded_text(target, &handle, &request.action, lease, guard)?;
++        verify_guarded_text(target, &handle, &request.action, guard)?;
+         let result = crate::execute_verified_action(target.adapter, &handle, request, lease)?;
+         return Ok((result, handle));
+     }
+@@ -211,7 +220,6 @@ fn verify_guarded_text(
+     target: RefActionContext<'_>,
+     handle: &NativeHandle,
+     action: &crate::Action,
+-    lease: &crate::InteractionLease,
+     guard: &BeforeTextDispatch<'_>,
+ ) -> Result<(), AppError> {
+     let (source_snapshot_id, _) = crate::refs::ref_token::resolve_ref_target(target.ref_id)?;
+@@ -219,7 +227,7 @@ fn verify_guarded_text(
+         AdapterError::stale_ref_because("Guard requires a retained native element token").unsent()
+     })?;
+     let (window, mut observed, index) =
+-        observe_saved_ref(target.adapter, target.entry, target.deadline, Some(lease), false)
++        observe_saved_window_ref_read_only(target.adapter, target.entry, target.deadline)
+             .map_err(AdapterError::unsent)?;
+     if !observed.is_exhaustive()
+         || target.entry.source.source_window_id.as_deref() != Some(window.id.as_str())
+diff --git a/crates/core/src/refs/resolve_saved_ref.rs b/crates/core/src/refs/resolve_saved_ref.rs
+index 6341090..c75a623 100644
+--- a/crates/core/src/refs/resolve_saved_ref.rs
++++ b/crates/core/src/refs/resolve_saved_ref.rs
+@@ -92,6 +92,39 @@ pub(crate) fn observe_saved_ref(
+     deadline: Deadline,
+     lease: Option<&crate::InteractionLease>,
+     identity_only: bool,
++) -> Result<SavedRefMatch, AdapterError> {
++    observe_saved_ref_using(adapter, entry, deadline, identity_only, |window, request| {
++        observe_window(adapter, request, window, lease)
++    })
++}
++
++/// Observe the recorded window directly. Renderer activation is a mutation and
++/// is never an allowed fallback while verifying a guarded write.
++pub(crate) fn observe_saved_window_ref_read_only(
++    adapter: &dyn PlatformAdapter,
++    entry: &RefEntry,
++    deadline: Deadline,
++) -> Result<SavedRefMatch, AdapterError> {
++    if entry.source.source_surface != crate::SnapshotSurface::Window
++        || entry.source.source_window_id.as_deref().is_none_or(str::is_empty)
++        || entry.source.renderer_accessibility_forced
++        || element_token(entry).is_none()
++    {
++        return Err(AdapterError::policy_denied(
++            "Guard requires a native window ref observed without renderer activation",
++        ).unsent());
++    }
++    observe_saved_ref_using(adapter, entry, deadline, false, |window, request| {
++        adapter.observe_tree(ObservationRoot::Window(window), request)
++    })
++}
++
++fn observe_saved_ref_using(
++    adapter: &dyn PlatformAdapter,
++    entry: &RefEntry,
++    deadline: Deadline,
++    identity_only: bool,
++    observe: impl FnOnce(&WindowInfo, &ObservationRequest) -> Result<ObservedTree, AdapterError>,
+ ) -> Result<SavedRefMatch, AdapterError> {
+     let token = element_token(entry);
+     if token.is_none() && !entry.identity.unique_at_capture {
+@@ -105,7 +138,7 @@ pub(crate) fn observe_saved_ref(
+     };
+     let mut request = whole_window_request(&base, deadline)?;
+     request.observation_mode.identity_only = identity_only;
+-    let observed = observe_window(adapter, &request, &window, lease)?;
++    let observed = observe(&window, &request)?;
+     let index = saved_ref_node(entry, token, &observed)?;
+     let node = observed
+         .nodes
+diff --git a/crates/core/src/snapshot/mod.rs b/crates/core/src/snapshot/mod.rs
+index 5cf27be..fb34fde 100644
+--- a/crates/core/src/snapshot/mod.rs
++++ b/crates/core/src/snapshot/mod.rs
+@@ -65,6 +65,28 @@ pub(crate) fn build_for_owners(
+             window_capture::capture_window(adapter, opts, window, deadline)
+         }
+     })?;
++    assemble_snapshot(owner, opts, capture)
++}
++
++/// Capture the exact window using the adapter read directly. Unlike the usual
++/// snapshot wrapper, this never enables renderer accessibility as a fallback.
++pub(crate) fn build_read_only_window(
++    adapter: &dyn PlatformAdapter,
++    opts: &TreeOptions,
++    window: WindowInfo,
++    deadline: crate::Deadline,
++) -> Result<SnapshotResult, AppError> {
++    let request = crate::ObservationRequest::snapshot(opts, deadline).validate()?;
++    let observed = adapter.observe_tree(crate::ObservationRoot::Window(&window), &request)?;
++    let capture = window_capture::WindowCapture::require_exhaustive(observed)?;
++    assemble_snapshot(SnapshotOwner::Window(window), opts, capture)
++}
++
++fn assemble_snapshot(
++    owner: SnapshotOwner,
++    opts: &TreeOptions,
++    capture: window_capture::WindowCapture,
++) -> Result<SnapshotResult, AppError> {
+     let identity_unproven = capture.identity_unproven.clone();
+     let (raw_tree, complete, nodes_observed, observed) = capture.into_parts()?;
+     let capture_proof = crate::refs::ref_capture_proof::CaptureProof::new(&observed);
+@@ -171,13 +193,20 @@ pub fn run_with_context(
+     context: &CommandContext,
+     timeout_ms: u64,
+ ) -> Result<SnapshotResult, AppError> {
+-    let mut result = build(
++    let result = build(
+         adapter,
+         opts,
+         target.app_name,
+         target.window_id,
+         crate::Deadline::after(timeout_ms)?,
+     )?;
++    persist_snapshot(result, context)
++}
++
++pub(crate) fn persist_snapshot(
++    mut result: SnapshotResult,
++    context: &CommandContext,
++) -> Result<SnapshotResult, AppError> {
+     let store = RefStore::for_session(context.session_id())?;
+     let snapshot_id = result.save_refmap(&store)?;
+     trace_artifacts::copy_refmap_if_full(context, &store, &snapshot_id, &result.refmap)?;
+diff --git a/crates/core/src/snapshot/window_capture.rs b/crates/core/src/snapshot/window_capture.rs
+index c7d3b0f..3708f3b 100644
+--- a/crates/core/src/snapshot/window_capture.rs
++++ b/crates/core/src/snapshot/window_capture.rs
+@@ -16,6 +16,21 @@ pub(crate) struct WindowCapture {
+ }
+ 
+ impl WindowCapture {
++    pub(crate) fn require_exhaustive(observed: ObservedTree) -> Result<Self, crate::AdapterError> {
++        if !observed.is_exhaustive() {
++            return Err(crate::AdapterError::new(
++                crate::ErrorCode::ActionFailed,
++                "Guarded observation requires a complete accessibility window tree",
++            )
++            .unsent());
++        }
++        Ok(Self {
++            observed,
++            presentation_depth: None,
++            identity_unproven: None,
++        })
++    }
++
+     pub(crate) fn into_parts(
+         self,
+     ) -> Result<(crate::AccessibilityNode, bool, usize, ObservedTree), AppError> {
+diff --git a/src/guarded_text_cli.rs b/src/guarded_text_cli.rs
+index 286c4f5..c632da5 100644
+--- a/src/guarded_text_cli.rs
++++ b/src/guarded_text_cli.rs
+@@ -1,7 +1,10 @@
+ use agent_desktop_core::{
+     Action, AdapterError, AppError, Deadline, ErrorCode, Rect, SystemOps,
+-    commands::guarded_text_stdio::{
+-        self, ConfirmedGuardedText, GuardedTextStdioArgs, ObservedTextProfile, TrustedPythonChecker,
++    commands::{
++        guarded_observe,
++        guarded_text_stdio::{
++            self, ConfirmedGuardedText, GuardedTextStdioArgs, ObservedTextProfile, TrustedPythonChecker,
++        },
+     },
+     context::CommandContext,
+     refs::validate_ref_id,
+@@ -18,6 +21,7 @@ use std::{
+ };
+ 
+ const NAME: &str = "guarded-text";
++const OBSERVE: &str = "guarded-observe";
+ const MAX_PACKET_BYTES: u64 = 4 * 1024 * 1024;
+ const MAX_TEXT_BYTES: usize = 128 * 1024;
+ 
+@@ -45,6 +49,31 @@ pub(crate) fn command() -> Command {
+         )
+ }
+ 
++pub(crate) fn observe_command() -> Command {
++    Command::new(OBSERVE)
++        .about("Read one complete macOS accessibility window with stable foreground identity")
++        .arg(
++            Arg::new("window-id")
++                .long("window-id")
++                .value_name("w-N")
++                .required(true)
++                .value_parser(parse_window_id)
++                .help("Exact native window ID from list-windows"),
++        )
++}
++
++fn parse_window_id(value: &str) -> Result<String, String> {
++    let number = value
++        .strip_prefix("w-")
++        .and_then(|number| number.parse::<u32>().ok())
++        .filter(|number| *number > 0);
++    if number.is_some_and(|number| value == format!("w-{number}")) {
++        Ok(value.to_owned())
++    } else {
++        Err("Expected an exact positive window ID of the form w-N".to_owned())
++    }
++}
++
+ /// Run before the normal cursor/permission helpers. Parsing a guarded command,
+ /// including its help and error paths, cannot initialize a desktop adapter.
+ pub(crate) fn route(args: &[OsString]) -> Option<ExitCode> {
+@@ -56,30 +85,58 @@ pub(crate) fn route(args: &[OsString]) -> Option<ExitCode> {
+             Err(error) => crate::report_output_failure(error),
+         });
+     }
+-    if first == "help" && args.get(1).map(OsString::as_os_str) == Some(OsStr::new(NAME)) {
++    if first == "help"
++        && args.get(1).is_some_and(|arg| guarded_command_name(arg.as_os_str()).is_some())
++    {
+         return Some(match crate::root_command().try_get_matches_from(
+             std::iter::once(OsStr::new("agent-desktop")).chain(args.iter().map(OsString::as_os_str)),
+         ) {
+             Err(error) => crate::report_parse_failure(error),
+-            Ok(_) => refuse("Use guarded-text --help"),
++            Ok(_) => crate::finish("help", Err(AppError::invalid_input("Use the command's --help"))),
+         });
+     }
+     if first == NAME {
+-        return Some(match command().try_get_matches_from(args.iter().cloned()) {
+-            Ok(matches) => crate::finish(NAME, run(&matches)),
+-            Err(error) => crate::report_parse_failure(error),
+-        });
++        return Some(parse_then_run(NAME, command(), args, run));
+     }
+-    if args.iter().any(|arg| arg.as_os_str() == OsStr::new(NAME))
+-        && crate::diagnostic::clap_command_name(args.iter().map(|arg| arg.to_string_lossy().into_owned())) == NAME
+-    {
+-        return Some(refuse("Use guarded-text as the first argument, without global options"));
++    if first == OBSERVE {
++        return Some(parse_then_run(OBSERVE, observe_command(), args, run_observe));
++    }
++    if args.iter().any(|arg| guarded_command_name(arg.as_os_str()).is_some()) {
++        let command_name = crate::diagnostic::clap_command_name(
++            args.iter().map(|arg| arg.to_string_lossy().into_owned()),
++        );
++        if let Some(name) = guarded_command_name(OsStr::new(&command_name)) {
++            return Some(crate::finish(name, Err(AppError::invalid_input(
++                "Use the guarded command as the first argument, without global options",
++            ))));
++        }
+     }
+     None
+ }
+ 
+-fn refuse(message: &str) -> ExitCode {
+-    crate::finish(NAME, Err(crate::pre_dispatch_error(AppError::invalid_input(message))))
++fn guarded_command_name(value: &OsStr) -> Option<&'static str> {
++    [NAME, OBSERVE].into_iter().find(|name| value == OsStr::new(name))
++}
++
++fn parse_then_run(
++    name: &str,
++    command: Command,
++    args: &[OsString],
++    run: impl FnOnce(&ArgMatches) -> Result<Value, AppError>,
++) -> ExitCode {
++    match command.try_get_matches_from(args.iter().cloned()) {
++        Ok(matches) => crate::finish(name, run(&matches)),
++        Err(error) => crate::report_parse_failure(error),
++    }
++}
++
++fn run_observe(matches: &ArgMatches) -> Result<Value, AppError> {
++    let window = matches
++        .get_one::<String>("window-id")
++        .ok_or_else(|| AppError::invalid_input("Missing --window-id"))?;
++    let context = headless_context(OBSERVE).map_err(crate::pre_dispatch_error)?;
++    guarded_observe::execute(window, &crate::build_adapter(), &context)
++        .map_err(crate::pre_dispatch_error)
+ }
+ 
+ #[derive(Deserialize)]
+@@ -279,7 +336,12 @@ fn run(matches: &ArgMatches) -> Result<Value, AppError> {
+             "Independently observed profile does not match the guarded request",
+         ));
+     }
+-    let context = headless_context().map_err(crate::pre_dispatch_error)?;
++    let context = headless_context(NAME).map_err(crate::pre_dispatch_error)?;
++    if context.multi_agent() && context.agent_id().is_none() {
++        return Err(AppError::invalid_input(
++            "Multi-agent sessions require AGENT_DESKTOP_AGENT_ID for guarded-text",
++        ));
++    }
+     let adapter = crate::build_adapter();
+     let permissions = Deadline::standard()
+         .and_then(|deadline| adapter.permission_report(deadline))
+@@ -298,20 +360,15 @@ fn run(matches: &ArgMatches) -> Result<Value, AppError> {
+     success_data(confirmed)
+ }
+ 
+-fn headless_context() -> Result<CommandContext, AppError> {
++fn headless_context(command: &str) -> Result<CommandContext, AppError> {
+     if !cfg!(target_os = "macos") {
+-        return Err(AppError::invalid_input("guarded-text is only supported on macOS"));
++        return Err(AppError::invalid_input(format!("{command} is only supported on macOS")));
+     }
+     agent_desktop_core::validate_state_root_env()?;
+     let session = resolve_active_session(None, std::env::var("AGENT_DESKTOP_SESSION").ok().as_deref())?;
+-    let context = CommandContext::new(session, None, false)?.with_headed(false)
+-        .with_agent_id(std::env::var("AGENT_DESKTOP_AGENT_ID").ok())?;
+-    if context.multi_agent() && context.agent_id().is_none() {
+-        return Err(AppError::invalid_input(
+-            "Multi-agent sessions require AGENT_DESKTOP_AGENT_ID for guarded-text",
+-        ));
+-    }
+-    Ok(context)
++    CommandContext::new(session, None, false)?
++        .with_headed(false)
++        .with_agent_id(std::env::var("AGENT_DESKTOP_AGENT_ID").ok())
+ }
+ 
+ fn success_data(confirmed: ConfirmedGuardedText) -> Result<Value, AppError> {
+@@ -390,6 +447,19 @@ mod tests {
+         ]).is_err());
+     }
+ 
++    #[test]
++    fn guarded_observe_arguments_cannot_enable_visual_or_headed_paths() {
++        assert!(observe_command().try_get_matches_from([OBSERVE, "--window-id", "w-2"]).is_ok());
++        for id in ["w-0", "w-01", "w--1", "OtherApp"] {
++            assert!(observe_command().try_get_matches_from([OBSERVE, "--window-id", id]).is_err());
++        }
++        for flag in ["--headed", "--debug", "--force-electron-a11y"] {
++            assert!(observe_command()
++                .try_get_matches_from([OBSERVE, "--window-id", "w-2", flag])
++                .is_err());
++        }
++    }
++
+     #[test]
+     fn success_uses_formal_action_result_and_confirmed_guard() {
+         let reported = success_data(ConfirmedGuardedText {
+diff --git a/src/main.rs b/src/main.rs
+index a4b88c4..0b6ff01 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -131,6 +131,7 @@ fn root_command() -> clap::Command {
+     Cli::command()
+         .subcommand(mcp::command())
+         .subcommand(guarded_text_cli::command())
++        .subcommand(guarded_text_cli::observe_command())
+ }
+ 
+ fn report_parse_failure(e: clap::Error) -> ExitCode {

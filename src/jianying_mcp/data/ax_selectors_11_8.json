@@ -1,0 +1,267 @@
+{
+  "schema_version": "1.1.0",
+  "target_app": {
+    "name": "剪映专业版",
+    "process_name": "VideoFusion-macOS",
+    "bundle_id": "com.lemon.lvpro",
+    "app_path": "/Applications/VideoFusion-macOS.app",
+    "tested_version": "11.8+"
+  },
+  "window_detection": {
+    "editor_markers": [
+      "MainWindowTitleBarExportBtn",
+      "MainTimeLineRoot"
+    ],
+    "home_anchors": {
+      "recycle_bin_btn": "automationrecycleBinBtn",
+      "draft_row": "HomePageDraft",
+      "draft_title_prefix": "HomePageDraftTitle:"
+    },
+    "open_panel": {
+      "title": "打开",
+      "goto_sheet_id": "GoToWindow",
+      "path_textfield_id": "PathTextField",
+      "ok_button_id": "OKButton",
+      "cancel_button_id": "CancelButton",
+      "confirm_names": [
+        "导入",
+        "打开"
+      ],
+      "cancel_names": [
+        "取消"
+      ]
+    },
+    "export_dialog": {
+      "title_prefix": "导出",
+      "subrole": "AXDialog"
+    },
+    "paste_attributes_dialog": {
+      "setup_btn": "automationsetupBtn",
+      "checkbox_role": "AXCheckBox"
+    }
+  },
+  "top_tabs": {
+    "expected_tree_main": {
+      "root_素材": "官方素材",
+      "root_音频": "音效库",
+      "root_文本": "新建文本",
+      "root_字幕": "新建字幕",
+      "root_贴纸": "贴纸库",
+      "root_特效": "画面特效",
+      "root_转场": "转场效果",
+      "root_滤镜": "滤镜库",
+      "root_调节": "新建调节"
+    },
+    "forbidden_credit_categories": [
+      "AI音频",
+      "AI音效",
+      "AI 生成",
+      "AI 一镜到底",
+      "🎬AI 一镜到底",
+      "AI生成",
+      "智能包装",
+      "数字人"
+    ],
+    "vip_text_markers": [
+      "vip",
+      "svip",
+      "开通会员",
+      "连续包月",
+      "积分",
+      "购买",
+      "充值",
+      "付费"
+    ]
+  },
+  "left_panel": {
+    "tree_main_prefix": "VETreeMainCellItem:",
+    "tree_sub_prefix": "VETreeSubCellItem:",
+    "effect_card_prefix": "EffectItemView:",
+    "media_card_prefix": "material.library.item.",
+    "import_media_btn": "barImportViewBtn_",
+    "local_subtitle_btn": "automationlocalSubtitleButton",
+    "local_subtitle_fallback_btn": "automationbtn"
+  },
+  "player": {
+    "canvas_adjust_btn": "playerCanvasAdjust",
+    "canvas_ratio_desc_map": {
+      "original": "rateOriginItem",
+      "原始": "rateOriginItem",
+      "custom": "rateCustomItem",
+      "自定义": "rateCustomItem",
+      "16:9": "rate169",
+      "4:3": "rate43",
+      "2.35:1": "rate235",
+      "2:1": "rate21",
+      "1.85:1": "rate185",
+      "9:16": "rate916",
+      "3:4": "rate34",
+      "1.125:1": "rate1125",
+      "1.125": "rate1125",
+      "1:1": "ratesqure",
+      "1:2": "rate12"
+    }
+  },
+  "timeline": {
+    "root_name": "MainTimeLineRoot",
+    "ruler_name": "TimeLineRulerAdsorb",
+    "progress_current": "currentProgress",
+    "progress_total": "totalProgress",
+    "main_track_adsorb": "mainTrackAdsorb",
+    "adsorb": "adsorb",
+    "mirror_btn": "mirror",
+    "reverse_btn": "reverse",
+    "track_prefixes": [
+      "MTLSVideoP",
+      "MTLSAudioP",
+      "MTLSTextP",
+      "MTLSText",
+      "MTLSFilterP",
+      "MTLSAdjustP",
+      "MTLSStickerP",
+      "MTLSEffectP"
+    ]
+  },
+  "inspector": {
+    "video_screen": {
+      "top_tabs": [
+        "video_screen"
+      ],
+      "subtab": "基础",
+      "transform_group": "automationtransformGroup",
+      "pos_x": "automationpositionValue",
+      "pos_y_up_anchor": "automationsecondUpButton",
+      "rotate_spinbox": "automationrotateSpinBox",
+      "keyframe_group_btn": "automationkeyFrameBtn",
+      "keyframe_scale_btn": "automationkeyFrame",
+      "keyframe_pos_btn": "automation",
+      "keyframe_rotate_btn": "automationrotateKeyFrameFlag",
+      "uniform_scale_switch": "automationuniformSwitchButton",
+      "blend_combobox": "automationmixModelCombobox"
+    },
+    "video_adjust": {
+      "top_tabs": [
+        "video_adjust"
+      ],
+      "subtab": "基础",
+      "setting_group": "automationpanelSettingGroup1",
+      "slider_indices": {
+        "temp": 0,
+        "temperature": 0,
+        "色温": 0,
+        "tint": 1,
+        "色调": 1,
+        "saturation": 2,
+        "饱和度": 2,
+        "vibrance": 3,
+        "自然饱和度": 3,
+        "brightness": 4,
+        "亮度": 4,
+        "contrast": 5,
+        "对比度": 5,
+        "highlight": 6,
+        "高光": 6,
+        "shadow": 7,
+        "阴影": 7,
+        "light_sense": 8,
+        "光感": 8,
+        "whites": 9,
+        "白色": 9,
+        "blacks": 10,
+        "黑色": 10,
+        "sharpen": 11,
+        "锐化": 11,
+        "clarity": 12,
+        "清晰度": 12,
+        "particles": 13,
+        "颗粒": 13,
+        "vignette": 14,
+        "暗角": 14,
+        "fade": 15,
+        "褪色": 15
+      }
+    },
+    "speed": {
+      "top_tabs": [
+        "video_speed",
+        "audio_speed"
+      ],
+      "subtab": "常规变速",
+      "speed_spinbox": "videoSpeedSpinBox",
+      "tone_change_checkbox": "automationtoneChangeCheckBox"
+    },
+    "audio": {
+      "top_tabs": [
+        "video_audio",
+        "audio_base"
+      ],
+      "subtab": "基础",
+      "basic_group": "automationbasicGroup"
+    },
+    "text": {
+      "top_tabs": [
+        "text_text"
+      ],
+      "subtab": "基础",
+      "textarea": "automationtextArea",
+      "font_section": "TextEditSettingPanelFont",
+      "pos_x": "automationpositionValue",
+      "pos_y_up_anchor": "automationsecondUpButton"
+    }
+  },
+  "export_dialog": {
+    "title_bar_export_btn": "MainWindowTitleBarExportBtn",
+    "file_name_input": "ExportFileNameInput",
+    "export_path_input": "ExportPathInput",
+    "ok_btn": "ExportOkBtn",
+    "cancel_btn": "automationcancel",
+    "close_btn": "automationcloseBtn",
+    "video_settings_group": "automationvideoPanelSettingsGroup",
+    "audio_settings_group": "automationaudioPanelSettingsGroup",
+    "dropdowns": {
+      "sharpness": "ExportSharpnessInput",
+      "format": "ExportFormatInput",
+      "fps": "FrameRateInput",
+      "bitrate": "ExportbitRateInput",
+      "audio_format": "AudioFormatInput",
+      "audio_sampling": "samplingInput"
+    },
+    "dropdown_offsets_y": {
+      "sharpness": {
+        "480p": 48,
+        "720p": 93,
+        "1080p": 138,
+        "2k": 183,
+        "4k": 228,
+        "8k": 273,
+        "原始": 318
+      },
+      "fps": {
+        "24": 41,
+        "25": 73,
+        "29.97": 105,
+        "30": 137,
+        "50": 169,
+        "59.94": 201,
+        "60": 233,
+        "120": 265
+      },
+      "format": {
+        "mov": 38,
+        "mp4": 72,
+        "mxf": 104
+      },
+      "audio_format": {
+        "mp3": 41,
+        "wav": 73,
+        "aac": 105,
+        "flac": 137
+      },
+      "bitrate": {
+        "更低": 41,
+        "推荐": 73,
+        "更高": 105
+      }
+    }
+  }
+}

@@ -1,0 +1,658 @@
+diff --git a/crates/core/src/actions/action_request.rs b/crates/core/src/actions/action_request.rs
+index 7975ae6..b40cb51 100644
+--- a/crates/core/src/actions/action_request.rs
++++ b/crates/core/src/actions/action_request.rs
+@@ -14,7 +14,7 @@ pub struct ActionRequest {
+     #[serde(skip)]
+     pub(crate) expected_process: Option<crate::ProcessIdentity>,
+     #[serde(skip)]
+-    pub(crate) guarded_native_text: bool,
++    pub(crate) guarded_native_semantic: bool,
+ }
+ 
+ impl ActionRequest {
+@@ -33,7 +33,7 @@ impl ActionRequest {
+             timeout_ms: None,
+             verified_point: None,
+             expected_process: None,
+-            guarded_native_text: false,
++            guarded_native_semantic: false,
+         }
+     }
+ 
+@@ -44,7 +44,7 @@ impl ActionRequest {
+             timeout_ms: None,
+             verified_point: None,
+             expected_process: None,
+-            guarded_native_text: false,
++            guarded_native_semantic: false,
+         }
+     }
+ 
+@@ -55,7 +55,7 @@ impl ActionRequest {
+             timeout_ms: None,
+             verified_point: None,
+             expected_process: None,
+-            guarded_native_text: false,
++            guarded_native_semantic: false,
+         }
+     }
+ 
+@@ -78,14 +78,14 @@ impl ActionRequest {
+         self.verified_point.as_ref()
+     }
+ 
+-    pub(crate) fn with_guarded_native_text(mut self) -> Self {
+-        self.guarded_native_text = true;
++    pub(crate) fn with_guarded_native_semantic(mut self) -> Self {
++        self.guarded_native_semantic = true;
+         self
+     }
+ 
+-    /// A same-lease guarded write permits a single native text assignment.
+-    pub fn guarded_native_text(&self) -> bool {
+-        self.guarded_native_text
++    /// A same-lease guard permits one native accessibility action without fallbacks.
++    pub fn guarded_native_semantic(&self) -> bool {
++        self.guarded_native_semantic
+     }
+ 
+     pub fn expected_process(&self) -> Option<&crate::ProcessIdentity> {
+@@ -171,11 +171,11 @@ mod tests {
+             request.expected_process(),
+             Some(&crate::ProcessIdentity::new(42, "generation-1"))
+         );
+-        let request = request.with_guarded_native_text();
++        let request = request.with_guarded_native_semantic();
+         let json = serde_json::to_value(&request).unwrap();
+         assert!(json.get("expected_process").is_none());
+-        assert!(request.guarded_native_text());
+-        assert!(json.get("guarded_native_text").is_none());
+-        assert!(!serde_json::from_value::<ActionRequest>(json).unwrap().guarded_native_text());
++        assert!(request.guarded_native_semantic());
++        assert!(json.get("guarded_native_semantic").is_none());
++        assert!(!serde_json::from_value::<ActionRequest>(json).unwrap().guarded_native_semantic());
+     }
+ }
+diff --git a/crates/core/src/actions/capability.rs b/crates/core/src/actions/capability.rs
+index c8be98e..02e63b6 100644
+--- a/crates/core/src/actions/capability.rs
++++ b/crates/core/src/actions/capability.rs
+@@ -1,6 +1,7 @@
+ use crate::actions::action::Action;
+ 
+ pub const CLICK: &str = "Click";
++pub const PRESS: &str = "Press";
+ pub const RIGHT_CLICK: &str = "RightClick";
+ pub const SET_VALUE: &str = "SetValue";
+ pub const SET_FOCUS: &str = "SetFocus";
+diff --git a/crates/core/src/commands/execute_by_ref.rs b/crates/core/src/commands/execute_by_ref.rs
+index 214c4f2..08f3b97 100644
+--- a/crates/core/src/commands/execute_by_ref.rs
++++ b/crates/core/src/commands/execute_by_ref.rs
+@@ -55,7 +55,7 @@ pub fn execute_with_timeout(
+         timeout_ms,
+         verified_point: None,
+         expected_process: None,
+-        guarded_native_text: false,
++        guarded_native_semantic: false,
+     };
+     execute_ref_action_with_context(
+         RefArgs {
+@@ -68,7 +68,7 @@ pub fn execute_with_timeout(
+     )
+ }
+ 
+-/// Perform one headless text write on a window-scoped snapshot ref. The hook
++/// Perform one headless native action on a window-scoped snapshot ref. The hook
+ /// runs after strict re-identification and actionability, immediately before
+ /// semantic dispatch, while the same interaction lease is still held.
+ ///
+@@ -84,24 +84,30 @@ pub fn execute_guarded_text(
+     context: &CommandContext,
+     check: impl for<'a> Fn(GuardedTextObservation<'a>) -> Result<(), crate::AdapterError>,
+ ) -> Result<crate::ActionResult, AppError> {
+-    let valid_action = match &action {
+-        Action::SetValue(value) => !value.is_empty() && !value.contains('\0'),
+-        Action::Clear => true,
+-        _ => false,
++    let required_role = match &action {
++        Action::SetValue(value) if !value.is_empty() && !value.contains('\0') => "textfield",
++        Action::Clear => "textfield",
++        Action::Click => "button",
++        _ => return Err(AppError::invalid_input("Expected guarded set-value, clear or click")),
+     };
+-    if !valid_action {
+-        return Err(AppError::invalid_input("Expected a guarded text set-value or clear"));
+-    }
+     let entry = crate::commands::helpers::load_ref_entry(ref_id, context)?;
+-    if entry.identity.role != "textfield"
++    if entry.identity.role != required_role
+         || entry.source.source_surface != crate::SnapshotSurface::Window
+         || entry.source.source_window_id.as_deref().is_none_or(str::is_empty)
+         || entry.source.renderer_accessibility_forced
+     {
+         return Err(AppError::invalid_input(
+-            "Guard requires a native window-scoped textfield ref without renderer activation",
++            "Guard requires a native window-scoped ref of the required role without renderer activation",
+         ));
+     }
++    if matches!(action, Action::Click)
++        && !crate::actions::capability::contains(
++            &entry.capabilities.available_actions,
++            crate::actions::capability::PRESS,
++        )
++    {
++        return Err(AppError::invalid_input("Guarded click requires an advertised native Press"));
++    }
+     if crate::refs::ref_identity::element_token(&entry).is_none() {
+         return Err(crate::AdapterError::stale_ref_because(
+             "Guard requires a retained native element token",
+@@ -121,7 +127,7 @@ pub fn execute_guarded_text(
+     );
+     dispatch_resolved_landing_with_guard(
+         target,
+-        ActionRequest::headless(action).with_guarded_native_text(),
++        ActionRequest::headless(action).with_guarded_native_semantic(),
+         &lease,
+         Some(&check),
+     )
+diff --git a/crates/core/src/commands/execute_by_ref_tests.rs b/crates/core/src/commands/execute_by_ref_tests.rs
+index aa9fa09..67a6a6c 100644
+--- a/crates/core/src/commands/execute_by_ref_tests.rs
++++ b/crates/core/src/commands/execute_by_ref_tests.rs
+@@ -124,6 +124,9 @@ impl SystemOps for StaleThenOkAdapter {
+ 
+ struct PolicyCaptureAdapter {
+     captured: Mutex<Option<ActionRequest>>,
++    dispatches: AtomicU32,
++    button: bool,
++    press_available: AtomicBool,
+     foreground_reads: AtomicU32,
+     foreground_changes: bool,
+     renderer_required: bool,
+@@ -134,12 +137,40 @@ impl PolicyCaptureAdapter {
+     fn new() -> Self {
+         Self {
+             captured: Mutex::new(None),
++            dispatches: AtomicU32::new(0),
++            button: false,
++            press_available: AtomicBool::new(false),
+             foreground_reads: AtomicU32::new(0),
+             foreground_changes: false,
+             renderer_required: false,
+             native_changed: AtomicBool::new(false),
+         }
+     }
++
++    fn new_press() -> Self {
++        Self {
++            button: true,
++            press_available: AtomicBool::new(true),
++            ..Self::new()
++        }
++    }
++
++    fn target_role(&self) -> &str {
++        if self.button { "button" } else { "textfield" }
++    }
++
++    fn target_actions(&self) -> Vec<String> {
++        use crate::actions::capability;
++        let mut actions = vec![
++            capability::CLICK.into(),
++            capability::PRESS_KEY.into(),
++            capability::SET_VALUE.into(),
++        ];
++        if self.button && self.press_available.load(Ordering::SeqCst) {
++            actions.push(capability::PRESS.into());
++        }
++        actions
++    }
+ }
+ 
+ impl ObservationOps for PolicyCaptureAdapter {
+@@ -193,7 +224,7 @@ impl ObservationOps for PolicyCaptureAdapter {
+         Ok(crate::LiveElement {
+             identity,
+             state: crate::ElementState {
+-                role: "textfield".into(),
++                role: self.target_role().into(),
+                 states: Vec::new(),
+                 value: self.captured.lock().unwrap().as_ref().and_then(|request| match &request.action {
+                     Action::SetValue(value) => Some(value.clone()),
+@@ -205,11 +236,7 @@ impl ObservationOps for PolicyCaptureAdapter {
+             },
+             states_complete: true,
+             bounds: Some(crate::Rect { x: 1.0, y: 1.0, width: 20.0, height: 20.0 }),
+-            available_actions: vec![
+-                crate::actions::capability::CLICK.into(),
+-                crate::actions::capability::PRESS_KEY.into(),
+-                crate::actions::capability::SET_VALUE.into(),
+-            ],
++            available_actions: self.target_actions(),
+         })
+     }
+ 
+@@ -261,9 +288,11 @@ impl ObservationOps for PolicyCaptureAdapter {
+         )?;
+         if is_window {
+             for node in &mut observed.nodes {
+-                if node.evidence.role.known().map(String::as_str) == Some("textfield") {
++                if node.evidence.role.known().map(String::as_str) == Some(self.target_role()) {
+                     node.evidence.identifiers = node.evidence.identifiers.clone()
+                         .with_retained_object(TEXT_TOKEN.into());
++                    node.evidence.ref_evidence.available_actions =
++                        crate::locator::live_locator::LocatorField::Known(self.target_actions());
+                 }
+             }
+         }
+@@ -282,6 +311,7 @@ impl ActionOps for PolicyCaptureAdapter {
+         _lease: &crate::InteractionLease,
+     ) -> Result<ActionResult, AdapterError> {
+         let name = request.action.name().to_string();
++        self.dispatches.fetch_add(1, Ordering::SeqCst);
+         *self.captured.lock().unwrap() = Some(request);
+         Ok(ActionResult::delivered_unverified(name))
+     }
+@@ -477,3 +507,74 @@ fn guarded_text_does_not_dispatch_to_a_replacement_with_the_same_name() {
+     assert_eq!(error.code(), "STALE_REF");
+     assert!(adapter.captured.lock().unwrap().is_none());
+ }
++
++#[test]
++fn guarded_press_revalidates_live_capability_after_the_checker() {
++    let _guard = HomeGuard::new();
++    let snapshot_id = snapshot_with_token("button", &["Click", "Press"], Some(TEXT_TOKEN));
++    let ref_id = format!("@{snapshot_id}:e1");
++    let adapter = PolicyCaptureAdapter::new_press();
++    let error = execute_guarded_text(
++        &ref_id,
++        Action::Click,
++        &adapter,
++        &CommandContext::default(),
++        |observation| {
++            assert_eq!(observation.ref_id, ref_id);
++            assert_eq!(observation.window.id, "w-1");
++            assert!(observation.tree.children.iter().any(|node| {
++                node.role == "button"
++                    && node.ref_id.as_deref() == Some(ref_id.as_str())
++                    && node.presentation.available_actions.iter().any(|action| action == "Press")
++            }));
++            adapter.press_available.store(false, Ordering::SeqCst);
++            Ok(())
++        },
++    )
++    .unwrap_err();
++    assert_eq!(error.code(), "STALE_REF");
++    assert!(matches!(error, AppError::Adapter(error)
++        if error.disposition == crate::DeliverySemantics::not_delivered()));
++    assert_eq!(adapter.dispatches.load(Ordering::SeqCst), 0);
++}
++
++#[test]
++fn guarded_press_requires_native_capability_in_the_original_ref() {
++    let _guard = HomeGuard::new();
++    let snapshot_id = snapshot_with_token("button", &["Click"], Some(TEXT_TOKEN));
++    let adapter = PolicyCaptureAdapter::new_press();
++    let error = execute_guarded_text(
++        &format!("@{snapshot_id}:e1"),
++        Action::Click,
++        &adapter,
++        &CommandContext::default(),
++        |_| panic!("generic Click must not reach the checker"),
++    )
++    .unwrap_err();
++    assert_eq!(error.code(), "INVALID_ARGS");
++    assert_eq!(adapter.dispatches.load(Ordering::SeqCst), 0);
++}
++
++#[test]
++fn guarded_press_dispatches_once_with_no_physical_policy() {
++    let _guard = HomeGuard::new();
++    let snapshot_id = snapshot_with_token("button", &["Click", "Press"], Some(TEXT_TOKEN));
++    let adapter = PolicyCaptureAdapter::new_press();
++    let result = execute_guarded_text(
++        &format!("@{snapshot_id}:e1"),
++        Action::Click,
++        &adapter,
++        &CommandContext::default(),
++        |_| {
++            assert_eq!(adapter.dispatches.load(Ordering::SeqCst), 0);
++            Ok(())
++        },
++    )
++    .unwrap();
++    assert_eq!(result.action, "click");
++    assert_eq!(adapter.dispatches.load(Ordering::SeqCst), 1);
++    let captured = adapter.captured.lock().unwrap();
++    let request = captured.as_ref().unwrap();
++    assert!(request.guarded_native_semantic());
++    assert_eq!(request.policy, InteractionPolicy::headless());
++}
+diff --git a/crates/core/src/commands/guarded_text_stdio.rs b/crates/core/src/commands/guarded_text_stdio.rs
+index 1f29efe..f573d4a 100644
+--- a/crates/core/src/commands/guarded_text_stdio.rs
++++ b/crates/core/src/commands/guarded_text_stdio.rs
+@@ -174,7 +174,7 @@ fn rebuilt_argv(ref_id: &str, action: &Action) -> Result<Vec<String>, AdapterErr
+             }
+             argv.push(value.clone());
+         }
+-        Action::Clear => {}
++        Action::Clear | Action::Click => {}
+         _ => return Err(AdapterError::policy_denied("Unsupported guarded text action")),
+     }
+     Ok(argv)
+diff --git a/crates/core/src/context/mod.rs b/crates/core/src/context/mod.rs
+index 107ae63..f1f2449 100644
+--- a/crates/core/src/context/mod.rs
++++ b/crates/core/src/context/mod.rs
+@@ -219,7 +219,7 @@ impl CommandContext {
+             timeout_ms: None,
+             verified_point: None,
+             expected_process: None,
+-            guarded_native_text: false,
++            guarded_native_semantic: false,
+         }
+     }
+ 
+diff --git a/crates/core/src/ref_action/mod.rs b/crates/core/src/ref_action/mod.rs
+index 1365aa5..91e58d1 100644
+--- a/crates/core/src/ref_action/mod.rs
++++ b/crates/core/src/ref_action/mod.rs
+@@ -244,7 +244,15 @@ fn verify_guarded_text(
+     if node.evidence.identifiers.retained_object() != Some(token) {
+         return Err(guarded_handle_changed().into());
+     }
+-    require_guarded_handle(target, handle, token)?;
++    if matches!(action, crate::Action::Click)
++        && (node.evidence.role.known().map(String::as_str) != Some("button")
++            || !node.evidence.ref_evidence.available_actions.known().is_some_and(|actions| {
++                crate::actions::capability::contains(actions, crate::actions::capability::PRESS)
++            }))
++    {
++        return Err(guarded_handle_changed().into());
++    }
++    require_guarded_handle(target, handle, token, action)?;
+     node.ref_id = Some(target.ref_id.to_owned());
+     let tree = observed
+         .into_accessibility_tree()
+@@ -275,7 +283,7 @@ fn verify_guarded_text(
+             .unsent()
+             .into());
+     }
+-    require_guarded_handle(target, handle, token)?;
++    require_guarded_handle(target, handle, token, action)?;
+     let current_foreground = guarded_foreground(target)?;
+     if current_foreground.pid != foreground.pid
+         || current_foreground.process_instance != foreground.process_instance
+@@ -295,17 +303,24 @@ fn require_guarded_handle(
+     target: RefActionContext<'_>,
+     handle: &NativeHandle,
+     token: &str,
++    action: &crate::Action,
+ ) -> Result<(), AdapterError> {
++    use crate::actions::capability;
++    let (role, required_action) = if matches!(action, crate::Action::Click) {
++        ("button", capability::PRESS)
++    } else {
++        ("textfield", capability::SET_VALUE)
++    };
+     let live = target
+         .adapter
+         .get_live_element(handle, target.deadline)
+         .map_err(AdapterError::unsent)?;
+     if live.identity.identifiers.retained_object() != Some(token)
+-        || live.state.role != "textfield"
++        || live.state.role != role
+         || live.state.enabled == Some(false)
+         || live.state.hidden == Some(true)
+         || live.state.offscreen == Some(true)
+-        || !live.available_actions.iter().any(|action| action == crate::actions::capability::SET_VALUE)
++        || !capability::contains(&live.available_actions, required_action)
+     {
+         return Err(guarded_handle_changed());
+     }
+@@ -313,7 +328,7 @@ fn require_guarded_handle(
+ }
+ 
+ fn guarded_handle_changed() -> AdapterError {
+-    AdapterError::stale_ref_because("Native text handle no longer matches the guarded observation")
++    AdapterError::stale_ref_because("Native handle no longer matches the guarded observation")
+         .unsent()
+ }
+ 
+diff --git a/crates/macos/src/actions/chain/chain_defs.rs b/crates/macos/src/actions/chain/chain_defs.rs
+index ba905c3..d72c966 100644
+--- a/crates/macos/src/actions/chain/chain_defs.rs
++++ b/crates/macos/src/actions/chain/chain_defs.rs
+@@ -40,6 +40,12 @@ mod imp {
+         continue_after_unverified_delivery: false,
+     };
+ 
++    pub(crate) static GUARDED_PRESS_CHAIN: ChainDef = ChainDef {
++        steps: &[ChainStep::Action("AXPress")],
++        suggestion: "Target a button that publishes a native AXPress action.",
++        continue_after_unverified_delivery: false,
++    };
++
+     pub(crate) fn click_chain(native_menu: bool) -> &'static ChainDef {
+         if native_menu {
+             &MENU_CLICK_CHAIN
+@@ -224,7 +230,7 @@ mod imp {}
+ 
+ #[cfg(target_os = "macos")]
+ pub(crate) use imp::{
+-    CLEAR_CHAIN, COLLAPSE_CHAIN, EXPAND_CHAIN, FOCUS_CHAIN, NATIVE_TEXT_VALUE_CHAIN,
+-    RIGHT_CLICK_CHAIN, SCROLL_TO_CHAIN,
+-    SEMANTIC_CLICK_CHAIN, SET_VALUE_CHAIN, click_chain, double_click, triple_click,
++    CLEAR_CHAIN, COLLAPSE_CHAIN, EXPAND_CHAIN, FOCUS_CHAIN, GUARDED_PRESS_CHAIN,
++    NATIVE_TEXT_VALUE_CHAIN, RIGHT_CLICK_CHAIN, SCROLL_TO_CHAIN, SEMANTIC_CLICK_CHAIN,
++    SET_VALUE_CHAIN, click_chain, double_click, triple_click,
+ };
+diff --git a/crates/macos/src/actions/chain/chain_tests.rs b/crates/macos/src/actions/chain/chain_tests.rs
+index ccd68ca..2f3545d 100644
+--- a/crates/macos/src/actions/chain/chain_tests.rs
++++ b/crates/macos/src/actions/chain/chain_tests.rs
+@@ -50,6 +50,23 @@ fn click_and_clear_prefer_physical_delivery_when_policy_allows_it() {
+     ));
+ }
+ 
++#[test]
++fn guarded_press_has_one_semantic_step_and_no_fallback() {
++    let chain = &crate::actions::chain::chain_defs::GUARDED_PRESS_CHAIN;
++    assert!(matches!(chain.steps, &[ChainStep::Action("AXPress")]));
++    assert!(!chain.continue_after_unverified_delivery);
++    let mut steps = Vec::new();
++    assert!(record_step_outcome(
++        &mut steps,
++        &chain.steps[0],
++        DeliveryOutcome::DeliveredUnverified,
++        chain.continue_after_unverified_delivery,
++    ));
++    assert_eq!(steps.len(), 1);
++    assert_eq!(steps[0].label(), "AXPress");
++    assert_eq!(steps[0].mechanism(), Some(StepMechanism::SemanticApi));
++}
++
+ #[test]
+ fn step_mechanism_tags_physical_for_cgclick_and_keyboard_clear() {
+     assert_eq!(
+diff --git a/crates/macos/src/actions/dispatch.rs b/crates/macos/src/actions/dispatch.rs
+index 9a0976a..a4a4669 100644
+--- a/crates/macos/src/actions/dispatch.rs
++++ b/crates/macos/src/actions/dispatch.rs
+@@ -30,6 +30,25 @@ mod imp {
+         let mut steps = Vec::new();
+         tracing::debug!("action: perform {label}");
+         match action {
++            Action::Click if request.guarded_native_semantic() => {
++                use crate::actions::ax_helpers::{advertises_action, element_role};
++                if request.policy != agent_desktop_core::InteractionPolicy::headless()
++                    || element_role(el, deadline)?.as_deref() != Some("button")
++                    || advertises_action(el, "AXPress", deadline) != Some(true)
++                {
++                    return Err(AdapterError::policy_denied(
++                        "Guarded click requires a headless button with native AXPress",
++                    ).with_disposition(agent_desktop_core::DeliverySemantics::not_delivered()));
++                }
++                steps.extend(run_chain(
++                    el,
++                    &chain_defs::GUARDED_PRESS_CHAIN,
++                    None,
++                    request,
++                    deadline,
++                )?);
++            }
++
+             Action::Click => {
+                 let native_menu = crate::tree::native_menu::is_native_menu(el, deadline)?
+                     || (request.policy.is_headed()
+@@ -62,7 +81,7 @@ mod imp {
+             }
+ 
+             Action::SetValue(val) => {
+-                let chain = if request.guarded_native_text() {
++                let chain = if request.guarded_native_semantic() {
+                     &chain_defs::NATIVE_TEXT_VALUE_CHAIN
+                 } else {
+                     &chain_defs::SET_VALUE_CHAIN
+@@ -181,7 +200,7 @@ mod imp {
+             }
+ 
+             Action::Clear => {
+-                let chain = if request.guarded_native_text() {
++                let chain = if request.guarded_native_semantic() {
+                     &chain_defs::NATIVE_TEXT_VALUE_CHAIN
+                 } else {
+                     &chain_defs::CLEAR_CHAIN
+diff --git a/crates/macos/src/tree/properties/action_list.rs b/crates/macos/src/tree/properties/action_list.rs
+index 13c6948..8f747cf 100644
+--- a/crates/macos/src/tree/properties/action_list.rs
++++ b/crates/macos/src/tree/properties/action_list.rs
+@@ -119,6 +119,12 @@ pub(crate) fn read_platform_available_actions(
+         push_unique(&mut read.actions, capability::COLLAPSE);
+     }
+ 
++    // Generic Click also covers AXOpen, AXConfirm and selection. Guarded presses
++    // need positive evidence of AXPress on the button itself.
++    if role == "button" && has("AXPress") {
++        push_unique(&mut read.actions, capability::PRESS);
++    }
++
+     (read, enabled_by_container)
+ }
+ 
+diff --git a/src/guarded_text_cli.rs b/src/guarded_text_cli.rs
+index c632da5..90dc1e7 100644
+--- a/src/guarded_text_cli.rs
++++ b/src/guarded_text_cli.rs
+@@ -27,10 +27,10 @@ const MAX_TEXT_BYTES: usize = 128 * 1024;
+ 
+ pub(crate) fn command() -> Command {
+     Command::new(NAME)
+-        .about("Perform one headless, independently guarded macOS accessibility text write")
++        .about("Perform one headless, independently guarded macOS accessibility action")
+         .long_about(
+             concat!(
+-                "Run one window-scoped SetValue or clear with a trusted, read-only Python checker. ",
++                "Run one native AXValue or AXPress action with a trusted, read-only Python checker. ",
+                 "Read {request,profile} from stdin. The trusted caller must obtain profile ",
+                 "(app_version, app_build, locale, layout_id) independently of request.expected. ",
+                 "To select the original ref namespace, set AGENT_DESKTOP_SESSION and, for a ",
+@@ -289,10 +289,15 @@ fn parse_action(request: &Value) -> Result<(&str, Action), AppError> {
+     validate_ref_id(ref_id).map_err(|_| malformed())?;
+     let source_snapshot = ref_id.strip_prefix('@').and_then(|id| id.rsplit_once(":e"))
+         .map(|(snapshot, _)| snapshot);
++    let (role, required_action) = match operation {
++        "set_value" | "clear" => ("textfield", "SetValue"),
++        "click" => ("button", "Press"),
++        _ => return Err(malformed()),
++    };
+     if text(&binding["control_id"]).is_none()
+-        || binding["selector"]["role"].as_str() != Some("textfield")
++        || binding["selector"]["role"].as_str() != Some(role)
+         || !selector_shape(&binding["selector"], true)
+-        || binding["required_ax_action"].as_str() != Some("SetValue")
++        || binding["required_ax_action"].as_str() != Some(required_action)
+         || source_snapshot != expected["snapshot_id"].as_str()
+         || !exact_fields(target, &target_fields)
+         || target_fields.iter().any(|field| target[*field] != binding[*field])
+@@ -307,6 +312,7 @@ fn parse_action(request: &Value) -> Result<(&str, Action), AppError> {
+             Action::SetValue(value.to_owned())
+         }
+         "clear" if exact_fields(binding, &target_fields) => Action::Clear,
++        "click" if exact_fields(binding, &target_fields) => Action::Click,
+         _ => return Err(malformed()),
+     };
+     guarded_text_stdio::validate_request_action(ref_id, &action, request)
+@@ -380,6 +386,15 @@ fn success_data(confirmed: ConfirmedGuardedText) -> Result<Value, AppError> {
+         screenshot_calls: u8,
+     }
+     let disposition = confirmed.action_result.disposition();
++    if confirmed.action_result.action == "click"
++        && !matches!(confirmed.action_result.steps.as_slice(), [step]
++            if step.label() == "AXPress"
++                && step.mechanism() == Some(agent_desktop_core::StepMechanism::SemanticApi)
++                && matches!(step.outcome, agent_desktop_core::ActionStepOutcome::Succeeded))
++    {
++        return Err(AdapterError::internal("Guarded click did not report exactly one native AXPress")
++            .with_disposition(disposition).into());
++    }
+     // The fixed core branch requires a window-scoped ref and bypasses all
+     // screenshot/visual-debug paths. The trusted checker must be read-only.
+     serde_json::to_value(Reply { confirmed, window_scoped: true, screenshot_calls: 0 })
+@@ -431,6 +446,53 @@ mod tests {
+         assert!(parse_action(&request).is_err());
+     }
+ 
++    #[test]
++    fn guarded_click_requires_exact_press_on_a_button_and_no_value() {
++        let mut packet = request();
++        let binding = json!({
++            "control_id": "fixture.button", "selector": {"role": "button", "name": "Go"},
++            "fresh_ref": "@s123:e1", "required_ax_action": "Press", "operation": "click",
++        });
++        packet["expected"]["semantic_target"] = binding.clone();
++        packet["action"] = json!({"argv": ["click", "@s123:e1"], "binding": binding});
++        assert!(matches!(parse_action(&packet).unwrap(), ("@s123:e1", Action::Click)));
++        assert!(command().render_long_help().to_string().contains("AXPress"));
++
++        for capability in ["Click", "SetValue", "AXPress"] {
++            let mut wrong = packet.clone();
++            wrong["action"]["binding"]["required_ax_action"] = json!(capability);
++            wrong["expected"]["semantic_target"]["required_ax_action"] = json!(capability);
++            assert!(parse_action(&wrong).is_err());
++        }
++        let mut wrong = packet.clone();
++        wrong["action"]["binding"]["selector"]["role"] = json!("menuitem");
++        wrong["expected"]["semantic_target"]["selector"]["role"] = json!("menuitem");
++        assert!(parse_action(&wrong).is_err());
++
++        packet["action"]["binding"]["value"] = json!("unexpected");
++        assert!(parse_action(&packet).is_err());
++        packet["action"]["binding"].as_object_mut().unwrap().remove("value");
++        packet["action"]["argv"] = json!(["click", "@s123:e1", "--headed"]);
++        assert!(parse_action(&packet).is_err());
++    }
++
++    #[test]
++    fn guarded_click_receipt_requires_one_semantic_axpress() {
++        use agent_desktop_core::{ActionResult, ActionStep, StepMechanism};
++        let confirm = |step| ConfirmedGuardedText {
++            action_result: ActionResult::delivered_unverified("click").with_steps(vec![step]),
++            guarded_against: json!({"app": "Fixture"}),
++        };
++        let step = ActionStep::succeeded("AXPress");
++        let result = success_data(confirm(step.clone().with_mechanism(StepMechanism::SemanticApi))).unwrap();
++        assert_eq!(result["action"], json!("click"));
++        assert_eq!(result["steps"][0]["label"], json!("AXPress"));
++        assert_eq!(result["steps"][0]["mechanism"], json!("semantic_api"));
++        assert_eq!(result["window_scoped"], json!(true));
++        assert_eq!(result["screenshot_calls"], json!(0));
++        assert!(success_data(confirm(step.with_mechanism(StepMechanism::PhysicalSynthetic))).is_err());
++    }
++
+     #[test]
+     fn profile_has_an_independent_input_and_help_cannot_request_headed() {
+         let packet = json!({

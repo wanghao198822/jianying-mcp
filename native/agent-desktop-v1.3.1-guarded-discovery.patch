@@ -1,0 +1,466 @@
+diff --git a/crates/core/src/adapter/observation.rs b/crates/core/src/adapter/observation.rs
+index a64fb7a..e97540d 100644
+--- a/crates/core/src/adapter/observation.rs
++++ b/crates/core/src/adapter/observation.rs
+@@ -67,6 +67,15 @@ pub trait ObservationOps: Send + Sync {
+         Err(AdapterError::not_supported("list_windows"))
+     }
+ 
++    /// Read the native role/subrole of this exact window without focusing it.
++    fn is_standard_window(
++        &self,
++        _window: &WindowInfo,
++        _deadline: Deadline,
++    ) -> Result<bool, AdapterError> {
++        Err(AdapterError::not_supported("standard window identification"))
++    }
++
+     fn list_apps(&self, _deadline: Deadline) -> Result<Vec<AppInfo>, AdapterError> {
+         Err(AdapterError::not_supported("list_apps"))
+     }
+diff --git a/crates/core/src/commands/guarded_discovery_tests.rs b/crates/core/src/commands/guarded_discovery_tests.rs
+new file mode 100644
+index 0000000..be4ec70
+--- /dev/null
++++ b/crates/core/src/commands/guarded_discovery_tests.rs
+@@ -0,0 +1,177 @@
++use super::*;
++use crate::{ActionOps, InputOps, InteractionLease, ObservationOps, ProcessId, SystemOps, WindowState};
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++const TARGET: &str = "example.fixture";
++
++fn app(name: &str, pid: u32, bundle_id: &str, instance: &str) -> AppInfo {
++    AppInfo {
++        name: name.into(),
++        pid: ProcessId::new(pid),
++        process_instance: Some(instance.into()),
++        bundle_id: Some(bundle_id.into()),
++        presentation: None,
++    }
++}
++
++fn window(id: &str) -> WindowInfo {
++    WindowInfo {
++        id: id.into(),
++        title: id.into(),
++        app: "Fixture".into(),
++        pid: ProcessId::new(10),
++        process_instance: Some("app-a".into()),
++        bounds: Some(Rect { x: 20.0, y: 30.0, width: 500.0, height: 350.0 }),
++        state: WindowState {
++            is_focused: false,
++            accessible: true,
++            minimized: Some(false),
++            visible: Some(true),
++        },
++    }
++}
++
++struct DiscoveryFixture {
++    apps: Vec<AppInfo>,
++    windows: Vec<WindowInfo>,
++    examined: Mutex<Vec<String>>,
++    foreground_reads: AtomicUsize,
++    owner_reads: AtomicUsize,
++    foreground_changes: bool,
++    owner_changes: bool,
++    window_changes: bool,
++}
++
++impl DiscoveryFixture {
++    fn new() -> Self {
++        Self {
++            apps: vec![
++                app("Fixture", 10, TARGET, "app-a"),
++                app("Fixture helper", 13, "example.fixture.helper", "helper"),
++            ],
++            windows: Vec::new(),
++            examined: Mutex::new(Vec::new()),
++            foreground_reads: AtomicUsize::new(0),
++            owner_reads: AtomicUsize::new(0),
++            foreground_changes: false,
++            owner_changes: false,
++            window_changes: false,
++        }
++    }
++}
++
++impl ObservationOps for DiscoveryFixture {
++    fn focused_app(&self, _: Deadline) -> Result<Option<AppInfo>, AdapterError> {
++        let read = self.foreground_reads.fetch_add(1, Ordering::Relaxed);
++        let instance = if self.foreground_changes && read > 0 { "front-b" } else { "front-a" };
++        Ok(Some(app("Front", 9, "example.front", instance)))
++    }
++
++    fn list_apps(&self, _: Deadline) -> Result<Vec<AppInfo>, AdapterError> {
++        let read = self.owner_reads.fetch_add(1, Ordering::Relaxed);
++        let mut apps = self.apps.clone();
++        if self.owner_changes && read > 0 {
++            apps[0].process_instance = Some("app-b".into());
++        }
++        Ok(apps)
++    }
++
++    fn list_windows(&self, filter: &WindowFilter, _: Deadline) -> Result<Vec<WindowInfo>, AdapterError> {
++        assert_eq!(filter.app.as_deref(), Some(TARGET));
++        assert!(!filter.focused_only);
++        Ok(self.windows.clone())
++    }
++
++    fn is_standard_window(&self, window: &WindowInfo, _: Deadline) -> Result<bool, AdapterError> {
++        self.examined.lock().unwrap().push(window.id.clone());
++        Ok(window.id != "w-4")
++    }
++}
++
++impl ActionOps for DiscoveryFixture {}
++impl InputOps for DiscoveryFixture {}
++
++impl SystemOps for DiscoveryFixture {
++    fn supported_surfaces(&self) -> Vec<SnapshotSurface> {
++        vec![SnapshotSurface::Window]
++    }
++
++    fn resolve_window_strict(&self, window: &WindowInfo, _: Deadline) -> Result<WindowInfo, AdapterError> {
++        let mut window = window.clone();
++        if self.window_changes {
++            window.bounds.as_mut().unwrap().x += 1.0;
++        }
++        Ok(window)
++    }
++
++    fn acquire_interaction_lease(&self, _: Deadline) -> Result<InteractionLease, AdapterError> {
++        panic!("window discovery never enters the input pipeline")
++    }
++}
++
++#[test]
++fn returns_only_proven_standard_windows_in_the_order_read() {
++    let mut fixture = DiscoveryFixture::new();
++    let mut hidden = window("w-2");
++    hidden.state.visible = Some(false);
++    let mut minimized = window("w-3");
++    minimized.state.minimized = Some(true);
++    let mut inaccessible = window("w-5");
++    inaccessible.state.accessible = false;
++    let mut owner = window("w-6");
++    owner.process_instance = Some("wrong-instance".into());
++    let mut no_frame = window("w-8");
++    no_frame.bounds.as_mut().unwrap().width = 0.0;
++    fixture.windows = vec![
++        window("w-9"), hidden, window("w-4"), minimized, inaccessible, owner,
++        window("w-7"), no_frame,
++    ];
++
++    let data = discover_windows(TARGET, &fixture).unwrap();
++    assert_eq!(data["application"]["bundle_id"], TARGET);
++    assert_eq!(data["application"]["process_instance"], "app-a");
++    assert_eq!(data["foreground"]["process_instance"], "front-a");
++    assert_eq!(data["screenshot_calls"], json!(0));
++    assert_eq!(data["windows"][0]["id"], "w-9");
++    assert_eq!(data["windows"][1]["id"], "w-7");
++    assert_eq!(data["windows"].as_array().unwrap().len(), 2);
++    let examined = fixture.examined.lock().unwrap();
++    assert!(examined.iter().map(String::as_str).eq(["w-9", "w-4", "w-7"]));
++    assert_eq!(fixture.owner_reads.load(Ordering::Relaxed), 2);
++    assert_eq!(fixture.foreground_reads.load(Ordering::Relaxed), 2);
++}
++
++#[test]
++fn known_app_with_no_eligible_windows_returns_an_empty_array() {
++    let fixture = DiscoveryFixture::new();
++    let data = discover_windows(TARGET, &fixture).unwrap();
++    assert_eq!(data["windows"], json!([]));
++    assert_eq!(data["screenshot_calls"], json!(0));
++}
++
++#[test]
++fn refuses_missing_or_duplicate_exact_bundle_instances() {
++    let mut fixture = DiscoveryFixture::new();
++    for name in ["Fixture", "example.fixt", "Example.fixture"] {
++        let error = discover_windows(name, &fixture).unwrap_err();
++        assert_eq!(error.code(), "APP_NOT_FOUND");
++    }
++    fixture.apps.push(app("Another Fixture", 12, TARGET, "second-instance"));
++    assert_eq!(discover_windows(TARGET, &fixture).unwrap_err().code(), "AMBIGUOUS_TARGET");
++    assert!(fixture.examined.lock().unwrap().is_empty());
++}
++
++#[test]
++fn refuses_foreground_owner_or_window_state_changes() {
++    for (foreground_changes, owner_changes, window_changes) in [
++        (true, false, false), (false, true, false), (false, false, true),
++    ] {
++        let mut fixture = DiscoveryFixture::new();
++        fixture.foreground_changes = foreground_changes;
++        fixture.owner_changes = owner_changes;
++        fixture.window_changes = window_changes;
++        fixture.windows = vec![window("w-7")];
++        assert_eq!(discover_windows(TARGET, &fixture).unwrap_err().code(), "STALE_REF");
++    }
++}
+diff --git a/crates/core/src/commands/guarded_observe.rs b/crates/core/src/commands/guarded_observe.rs
+index 0066070..582f96a 100644
+--- a/crates/core/src/commands/guarded_observe.rs
++++ b/crates/core/src/commands/guarded_observe.rs
+@@ -1,6 +1,6 @@
+ use crate::{
+     AdapterError, AppError, AppInfo, CommandContext, Deadline, ErrorCode, PlatformAdapter, Rect,
+-    SnapshotSurface, TreeOptions, WindowInfo,
++    SnapshotSurface, TreeOptions, WindowFilter, WindowInfo,
+     commands::snapshot::format_snapshot_fields,
+     snapshot::{self, SnapshotResult},
+     system::app_lookup::resolve_app_owning,
+@@ -28,6 +28,77 @@ pub fn execute(
+     }))
+ }
+ 
++/// Discover existing standard windows for exactly one running app instance.
++/// Bracket read-only inventory and AX metadata with fresh owner and foreground
++/// reads. This operation has no snapshot, renderer activation, or input path.
++pub fn discover_windows(bundle_id: &str, adapter: &dyn PlatformAdapter) -> Result<Value, AppError> {
++    let deadline = Deadline::after(10_000)?;
++    adapter.check_surface_support(SnapshotSurface::Window)?;
++    let foreground = read_foreground(adapter, deadline)?;
++    let application = exact_bundle_app(bundle_id, adapter, deadline)?;
++    let candidates = adapter.list_windows(
++        &WindowFilter { focused_only: false, app: Some(bundle_id.to_owned()) },
++        deadline,
++    )?;
++    let mut windows = Vec::new();
++    for window in candidates {
++        if window.is_process_owner() || window.app != application.name
++            || window.pid != application.pid || window.process_instance != application.process_instance
++            || eligible_window_bounds(&window).is_err()
++            || !adapter.is_standard_window(&window, deadline)?
++        {
++            continue;
++        }
++        let latest = adapter.resolve_window_strict(&window, deadline)?;
++        if !same_window(&window, &latest) {
++            return Err(stale("Window identity or state changed during guarded discovery"));
++        }
++        windows.push(latest);
++    }
++
++    let latest_application = exact_bundle_app(bundle_id, adapter, deadline)?;
++    if !same_app(&application, &latest_application) {
++        return Err(stale("Application identity changed during guarded discovery"));
++    }
++    let latest_foreground = read_foreground(adapter, deadline)?;
++    if !same_app(&foreground, &latest_foreground) {
++        return Err(stale("Foreground identity changed during guarded discovery"));
++    }
++    deadline.ensure_remaining()?;
++    Ok(json!({
++        "application": application,
++        "windows": windows,
++        "foreground": foreground,
++        "screenshot_calls": 0,
++    }))
++}
++
++fn exact_bundle_app(
++    bundle_id: &str,
++    adapter: &dyn PlatformAdapter,
++    deadline: Deadline,
++) -> Result<AppInfo, AppError> {
++    let mut matches = adapter.list_apps(deadline)?.into_iter()
++        .filter(|app| app.bundle_id.as_deref() == Some(bundle_id));
++    let Some(app) = matches.next() else {
++        return Err(AdapterError::new(
++            ErrorCode::AppNotFound,
++            "No running application has the requested exact bundle ID",
++        ).unsent().into());
++    };
++    if matches.next().is_some() {
++        return Err(AdapterError::ambiguous_target(
++            "More than one running application has the requested exact bundle ID",
++        ).unsent().into());
++    }
++    if app.pid.get() == 0 || app.name.trim().is_empty()
++        || app.process_instance.as_deref().is_none_or(str::is_empty)
++    {
++        return Err(stale("Running application is missing its exact process identity"));
++    }
++    Ok(app)
++}
++
+ struct Observation {
+     application: AppInfo,
+     window: WindowInfo,
+@@ -142,3 +213,7 @@ fn stale(message: &str) -> AppError {
+ #[cfg(test)]
+ #[path = "guarded_observe_tests.rs"]
+ mod tests;
++
++#[cfg(test)]
++#[path = "guarded_discovery_tests.rs"]
++mod discovery_tests;
+diff --git a/crates/macos/src/system/window/window_resolve.rs b/crates/macos/src/system/window/window_resolve.rs
+index aadd637..79702f4 100644
+--- a/crates/macos/src/system/window/window_resolve.rs
++++ b/crates/macos/src/system/window/window_resolve.rs
+@@ -60,6 +60,22 @@ pub(crate) fn resolve_window_strict(
+     Ok(resolved)
+ }
+ 
++/// Match the exact native window number and AXWindow role, never a title fallback.
++pub(crate) fn is_standard_window(
++    win: &WindowInfo,
++    deadline: std::time::Instant,
++) -> Result<bool, AdapterError> {
++    let (window_number, record) = locate_verified_record_until(win, deadline)?;
++    let Some(element) = ax_window_element_for_number(record.pid, window_number, None, deadline)?
++    else {
++        return Ok(false);
++    };
++    let subrole = crate::tree::resolve::resolve_ax_read::read_string(
++        &element, "AXSubrole", deadline,
++    )?;
++    Ok(subrole.as_deref() == Some("AXStandardWindow"))
++}
++
+ fn locate_verified_record_until(
+     win: &WindowInfo,
+     deadline: std::time::Instant,
+diff --git a/crates/macos/src/tree/adapter.rs b/crates/macos/src/tree/adapter.rs
+index 9159ada..151c451 100644
+--- a/crates/macos/src/tree/adapter.rs
++++ b/crates/macos/src/tree/adapter.rs
+@@ -78,6 +78,17 @@ impl ObservationOps for MacOSAdapter {
+         )
+     }
+ 
++    fn is_standard_window(
++        &self,
++        window: &WindowInfo,
++        deadline: Deadline,
++    ) -> Result<bool, AdapterError> {
++        crate::system::window::window_resolve::is_standard_window(
++            window,
++            crate::tree::locator_deadline::from_operation(deadline)?,
++        )
++    }
++
+     fn list_apps(&self, deadline: Deadline) -> Result<Vec<AppInfo>, AdapterError> {
+         crate::system::app::app_inventory::list_apps_complete_until(
+             crate::tree::locator_deadline::from_operation(deadline)?,
+diff --git a/src/guarded_text_cli.rs b/src/guarded_text_cli.rs
+index 98bfa27..3caa905 100644
+--- a/src/guarded_text_cli.rs
++++ b/src/guarded_text_cli.rs
+@@ -22,6 +22,7 @@ use std::{
+ 
+ const NAME: &str = "guarded-text";
+ const OBSERVE: &str = "guarded-observe";
++const DISCOVERY: &str = "guarded-windows";
+ const MAX_PACKET_BYTES: u64 = 4 * 1024 * 1024;
+ const MAX_TEXT_BYTES: usize = 128 * 1024;
+ 
+@@ -63,6 +64,28 @@ pub(crate) fn observe_command() -> Command {
+         )
+ }
+ 
++pub(crate) fn discovery_command() -> Command {
++    Command::new(DISCOVERY)
++        .about("List existing standard macOS windows for an exact bundle ID without changing focus")
++        .arg(
++            Arg::new("bundle-id")
++                .long("bundle-id")
++                .required(true)
++                .value_parser(parse_bundle_id)
++                .help("Exact, case-sensitive bundle identifier of one running application"),
++        )
++}
++
++fn parse_bundle_id(value: &str) -> Result<String, String> {
++    if value.split('.').all(|part| {
++        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
++    }) {
++        Ok(value.to_owned())
++    } else {
++        Err("Expected an exact bundle identifier".to_owned())
++    }
++}
++
+ fn parse_window_id(value: &str) -> Result<String, String> {
+     let number = value
+         .strip_prefix("w-")
+@@ -102,6 +125,9 @@ pub(crate) fn route(args: &[OsString]) -> Option<ExitCode> {
+     if first == OBSERVE {
+         return Some(parse_then_run(OBSERVE, observe_command(), args, run_observe));
+     }
++    if first == DISCOVERY {
++        return Some(parse_then_run(DISCOVERY, discovery_command(), args, run_discovery));
++    }
+     if args.iter().any(|arg| guarded_command_name(arg.as_os_str()).is_some()) {
+         let command_name = crate::diagnostic::clap_command_name(
+             args.iter().map(|arg| arg.to_string_lossy().into_owned()),
+@@ -116,7 +142,7 @@ pub(crate) fn route(args: &[OsString]) -> Option<ExitCode> {
+ }
+ 
+ fn guarded_command_name(value: &OsStr) -> Option<&'static str> {
+-    [NAME, OBSERVE].into_iter().find(|name| value == OsStr::new(name))
++    [NAME, OBSERVE, DISCOVERY].into_iter().find(|name| value == OsStr::new(name))
+ }
+ 
+ fn parse_then_run(
+@@ -131,6 +157,17 @@ fn parse_then_run(
+     }
+ }
+ 
++fn run_discovery(matches: &ArgMatches) -> Result<Value, AppError> {
++    if !cfg!(target_os = "macos") {
++        return Err(AppError::invalid_input("guarded-windows is only supported on macOS"));
++    }
++    let bundle_id = matches
++        .get_one::<String>("bundle-id")
++        .ok_or_else(|| AppError::invalid_input("Missing --bundle-id"))?;
++    guarded_observe::discover_windows(bundle_id, &crate::build_adapter())
++        .map_err(crate::pre_dispatch_error)
++}
++
+ fn run_observe(matches: &ArgMatches) -> Result<Value, AppError> {
+     let window = matches
+         .get_one::<String>("window-id")
+@@ -600,6 +637,25 @@ mod tests {
+         ]).is_err());
+     }
+ 
++    #[test]
++    fn guarded_windows_requires_an_exact_bundle_and_no_gui_flags() {
++        assert_eq!(guarded_command_name(OsStr::new("guarded-windows")), Some(DISCOVERY));
++        assert!(discovery_command()
++            .try_get_matches_from([DISCOVERY, "--bundle-id", "example.fixture"])
++            .is_ok());
++        assert!(discovery_command().try_get_matches_from([DISCOVERY]).is_err());
++        for id in ["", " example.fixture", "example.*", "example..fixture", "fixture/app"] {
++            assert!(discovery_command()
++                .try_get_matches_from([DISCOVERY, "--bundle-id", id])
++                .is_err());
++        }
++        for flag in ["--headed", "--debug", "--screenshot"] {
++            assert!(discovery_command()
++                .try_get_matches_from([DISCOVERY, "--bundle-id", "example.fixture", flag])
++                .is_err());
++        }
++    }
++
+     #[test]
+     fn guarded_observe_arguments_cannot_enable_visual_or_headed_paths() {
+         assert!(observe_command().try_get_matches_from([OBSERVE, "--window-id", "w-2"]).is_ok());
+diff --git a/src/main.rs b/src/main.rs
+index 0b6ff01..72a84f3 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -132,6 +132,7 @@ fn root_command() -> clap::Command {
+         .subcommand(mcp::command())
+         .subcommand(guarded_text_cli::command())
+         .subcommand(guarded_text_cli::observe_command())
++        .subcommand(guarded_text_cli::discovery_command())
+ }
+ 
+ fn report_parse_failure(e: clap::Error) -> ExitCode {

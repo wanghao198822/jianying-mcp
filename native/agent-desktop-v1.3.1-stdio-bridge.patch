@@ -1,0 +1,405 @@
+diff --git a/crates/core/src/commands/guarded_text_stdio.rs b/crates/core/src/commands/guarded_text_stdio.rs
+new file mode 100644
+index 0000000..ecceaab
+--- /dev/null
++++ b/crates/core/src/commands/guarded_text_stdio.rs
+@@ -0,0 +1,271 @@
++//! Stdio bridge for an already trusted host and its read-only text checker.
++
++use crate::{
++    Action, ActionResult, AdapterError, AppError, AppInfo, CommandContext, Deadline, PlatformAdapter,
++    commands::execute_by_ref::{GuardedTextObservation, execute_guarded_text},
++};
++use serde::Deserialize;
++use serde_json::{Value, json};
++
++use std::{
++    io::{Read, Write},
++    path::Path,
++    process::{Child, Command, Stdio},
++    thread,
++    time::Duration,
++};
++
++const CHECKER_REPLY_PADDING: u64 = 4096;
++
++/// The host obtains this profile from the observed running app and layout.
++/// Populate it independently of the request's expected fields.
++pub struct ObservedTextProfile<'a> {
++    pub app_version: &'a str,
++    pub app_build: &'a str,
++    pub locale: &'a str,
++    pub layout_id: &'a str,
++}
++
++pub struct GuardedTextStdioArgs<'a> {
++    pub ref_id: &'a str,
++    pub action: Action,
++    pub request: &'a Value,
++    pub profile: ObservedTextProfile<'a>,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct CheckedText {
++    argv: Vec<String>,
++    guarded_against: Value,
++}
++
++/// The same token is used for initial observation and the in-lease readback.
++pub fn foreground_token(foreground: &AppInfo) -> Result<String, AdapterError> {
++    let instance = required_text(
++        foreground.process_instance.as_deref(),
++        "foreground process instance",
++    )?;
++    Ok(json!([foreground.pid, instance]).to_string())
++}
++
++/// Run the existing guarded core action with a synchronous stdio check.
++/// `invoke_checker` is supplied by the host and must call its fixed trusted
++/// checker with the bytes as stdin, returning successful stdout within the
++/// supplied deadline. The checker must be read-only and must not invoke
++/// another agent-desktop action or take another interaction lease.
++pub fn execute(
++    args: GuardedTextStdioArgs<'_>,
++    adapter: &dyn PlatformAdapter,
++    context: &CommandContext,
++    invoke_checker: impl Fn(&[u8], Deadline) -> Result<Vec<u8>, AdapterError>,
++) -> Result<ActionResult, AppError> {
++    let GuardedTextStdioArgs {
++        ref_id,
++        action,
++        request,
++        profile,
++    } = args;
++    execute_guarded_text(ref_id, action, adapter, context, |observed| {
++        let input = envelope(request, &profile, &observed)?;
++        let argv = rebuilt_argv(observed.ref_id, observed.action)?;
++        let expected = expected_guard(request, &argv)?;
++        let stdin = serde_json::to_vec(&input).map_err(|_| {
++            AdapterError::internal("Could not encode the guarded text observation")
++        })?;
++        observed.deadline.ensure_remaining()?;
++        let stdout = invoke_checker(&stdin, observed.deadline)?;
++        observed.deadline.ensure_remaining()?;
++        check_stdout(&stdout, &argv, expected)
++    })
++}
++
++fn envelope(
++    request: &Value,
++    profile: &ObservedTextProfile<'_>,
++    observed: &GuardedTextObservation<'_>,
++) -> Result<Value, AdapterError> {
++    let instance = required_text(
++        observed.window.process_instance.as_deref(),
++        "target process instance",
++    )?;
++    let bundle = required_text(observed.app.bundle_id.as_deref(), "target bundle ID")?;
++    let frame = observed.window.bounds.as_ref().ok_or_else(|| {
++        AdapterError::stale_ref_because("Window bounds are unavailable for the guarded write")
++    })?;
++    Ok(json!({
++        "request": request,
++        "observation": {
++            "app": observed.app.name,
++            "bundle_id": bundle,
++            "window_id": observed.window.id,
++            "window_frame": frame,
++            "pid": observed.window.pid,
++            "process_instance": instance,
++            "foreground": observed.foreground,
++            "foreground_token": foreground_token(observed.foreground)?,
++            "snapshot_id": observed.source_snapshot_id,
++            "snapshot_complete": true,
++            "complete_for_absence": true,
++            "surface": "window",
++            "app_version": required_text(Some(profile.app_version), "running app version")?,
++            "app_build": required_text(Some(profile.app_build), "running app build")?,
++            "locale": required_text(Some(profile.locale), "observed locale")?,
++            "layout_id": required_text(Some(profile.layout_id), "observed layout")?,
++        },
++        "tree": observed.tree,
++    }))
++}
++
++fn required_text<'a>(value: Option<&'a str>, label: &str) -> Result<&'a str, AdapterError> {
++    value.filter(|text| !text.trim().is_empty()).ok_or_else(|| {
++        AdapterError::stale_ref_because(format!("Missing {label} in the guarded text observation"))
++    })
++}
++
++fn rebuilt_argv(ref_id: &str, action: &Action) -> Result<Vec<String>, AdapterError> {
++    let mut argv = vec![action.name().to_owned(), ref_id.to_owned()];
++    match action {
++        Action::SetValue(value) => {
++            if value.starts_with('-') {
++                argv.push("--".to_owned());
++            }
++            argv.push(value.clone());
++        }
++        Action::Clear => {}
++        _ => return Err(AdapterError::policy_denied("Unsupported guarded text action")),
++    }
++    Ok(argv)
++}
++
++fn expected_guard<'a>(request: &'a Value, argv: &[String]) -> Result<&'a Value, AdapterError> {
++    let requested_argv = request.pointer("/action/argv").and_then(Value::as_array);
++    if !requested_argv.is_some_and(|values| {
++        values.len() == argv.len()
++            && values.iter().zip(argv).all(|(value, arg)| value.as_str() == Some(arg.as_str()))
++    }) {
++        return Err(AdapterError::policy_denied(
++            "Requested argv differs from the live guarded text action",
++        ));
++    }
++    request
++        .get("expected")
++        .filter(|value| value.is_object())
++        .ok_or_else(|| AdapterError::policy_denied("The guarded text request has no expected fields"))
++}
++
++fn check_stdout(stdout: &[u8], argv: &[String], expected: &Value) -> Result<(), AdapterError> {
++    let checked: CheckedText = serde_json::from_slice(stdout).map_err(|_| {
++        AdapterError::policy_denied("Trusted text checker returned an invalid response")
++    })?;
++    if checked.argv.as_slice() != argv || &checked.guarded_against != expected {
++        return Err(AdapterError::policy_denied(
++            "Trusted text checker did not confirm this ref, operation, value and guard",
++        ));
++    }
++    Ok(())
++}
++
++/// An approved external checker. The executable and script are fixed by the
++/// trusted host; use a checker that does not create additional processes.
++/// No arguments are taken from the wire request or reply.
++pub struct TrustedPythonChecker<'a> {
++    pub python: &'a Path,
++    pub script: &'a Path,
++}
++
++impl TrustedPythonChecker<'_> {
++    pub fn invoke(&self, input: &[u8], deadline: Deadline) -> Result<Vec<u8>, AdapterError> {
++        if [self.python, self.script]
++            .iter()
++            .any(|path| !path.is_absolute() || !path.is_file())
++        {
++            return Err(AdapterError::policy_denied(
++                "Trusted Python executable and checker script must be absolute files",
++            ));
++        }
++        deadline.ensure_remaining()?;
++        let mut child = Command::new(self.python)
++            .arg("-B")
++            .arg(self.script)
++            .arg("--check-stdin")
++            .env_clear()
++            .env("PYTHONUTF8", "1")
++            .env("PYTHONNOUSERSITE", "1")
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::null())
++            .spawn()
++            .map_err(|_| AdapterError::internal("Could not start the trusted text checker"))?;
++        let result = exchange_stdio(&mut child, input.to_vec(), deadline);
++        if result.is_err() {
++            let _ = child.kill();
++            let _ = child.wait();
++        }
++        result
++    }
++}
++
++fn exchange_stdio(
++    child: &mut Child,
++    input: Vec<u8>,
++    deadline: Deadline,
++) -> Result<Vec<u8>, AdapterError> {
++    let reply_limit = checker_reply_limit(input.len());
++    let mut stdin = child.stdin.take().ok_or_else(checker_io_error)?;
++    let stdout = child.stdout.take().ok_or_else(checker_io_error)?;
++    // Keep pipe writes and reads concurrent, so neither can deadlock on the
++    // other pipe's capacity while the interaction lease is held.
++    let writer = thread::Builder::new()
++        .spawn(move || stdin.write_all(&input))
++        .map_err(|_| checker_io_error())?;
++    let reader = thread::Builder::new()
++        .spawn(move || {
++            let mut bytes = Vec::new();
++            stdout.take(reply_limit.saturating_add(1)).read_to_end(&mut bytes)?;
++            Ok::<Vec<u8>, std::io::Error>(bytes)
++        })
++        .map_err(|_| checker_io_error())?;
++    loop {
++        deadline.ensure_remaining()?;
++        if let Some(status) = child.try_wait().map_err(|_| checker_io_error())? {
++            if !status.success() {
++                return Err(AdapterError::policy_denied("Trusted text checker refused the request"));
++            }
++            if writer.is_finished() && reader.is_finished() {
++                break;
++            }
++        }
++        thread::sleep(deadline.remaining().min(Duration::from_millis(5)));
++    }
++    writer
++        .join()
++        .map_err(|_| checker_io_error())?
++        .map_err(|_| checker_io_error())?;
++    let bytes = reader
++        .join()
++        .map_err(|_| checker_io_error())?
++        .map_err(|_| checker_io_error())?;
++    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > reply_limit {
++        return Err(AdapterError::policy_denied("Trusted text checker reply exceeded its limit"));
++    }
++    Ok(bytes)
++}
++
++fn checker_reply_limit(input_bytes: usize) -> u64 {
++    // The response echoes argv and guard fields already represented in stdin.
++    // Allow for the checker's whitespace and number spelling without imposing
++    // a smaller limit than an otherwise valid large text write.
++    u64::try_from(input_bytes)
++        .unwrap_or(u64::MAX)
++        .saturating_mul(2)
++        .saturating_add(CHECKER_REPLY_PADDING)
++}
++
++fn checker_io_error() -> AdapterError {
++    AdapterError::internal("Trusted text checker stdio exchange failed")
++}
++
++#[cfg(test)]
++#[path = "guarded_text_stdio_tests.rs"]
++mod tests;
+diff --git a/crates/core/src/commands/guarded_text_stdio_tests.rs b/crates/core/src/commands/guarded_text_stdio_tests.rs
+new file mode 100644
+index 0000000..9ff1d39
+--- /dev/null
++++ b/crates/core/src/commands/guarded_text_stdio_tests.rs
+@@ -0,0 +1,110 @@
++use super::*;
++
++fn app(name: &str, pid: u32, instance: &str, bundle: &str) -> AppInfo {
++    AppInfo {
++        name: name.to_owned(),
++        pid: crate::ProcessId::new(pid),
++        process_instance: Some(instance.to_owned()),
++        bundle_id: Some(bundle.to_owned()),
++        presentation: None,
++    }
++}
++
++#[test]
++fn serializes_observed_profile_and_preserves_original_ref_context() {
++    let ref_id = "@s123:e1";
++    let target = app("Fixture", 12, "process-a", "example.fixture");
++    let foreground = app("Foreground", 21, "process-b", "example.front");
++    let mut tree = crate::adapter::minimal_accessibility_node("window", "Fixture");
++    let mut field = crate::adapter::minimal_accessibility_node("textfield", "Search");
++    field.ref_id = Some(ref_id.to_owned());
++    tree.children.push(field);
++    let window = crate::WindowInfo {
++        id: "w-10".into(),
++        title: "Fixture".into(),
++        app: target.name.clone(),
++        pid: target.pid,
++        process_instance: target.process_instance.clone(),
++        state: Default::default(),
++        bounds: Some(crate::Rect {
++            x: 3.0,
++            y: 4.0,
++            width: 100.0,
++            height: 90.0,
++        }),
++    };
++    let profile = ObservedTextProfile {
++        app_version: "actual",
++        app_build: "actual-build",
++        locale: "zh-Hans",
++        layout_id: "home",
++    };
++    let request = json!({"expected": {"app_version": "wanted", "foreground_token": "other"}});
++    let observed = GuardedTextObservation {
++        ref_id,
++        source_snapshot_id: "s123".into(),
++        action: &Action::Clear,
++        window: &window,
++        app: &target,
++        foreground: &foreground,
++        tree,
++        deadline: Deadline::standard().unwrap(),
++    };
++    let payload = envelope(&request, &profile, &observed).unwrap();
++    assert_eq!(payload["request"], request);
++    assert_eq!(payload["observation"]["app_version"], json!("actual"));
++    assert_eq!(payload["observation"]["pid"], json!(12));
++    assert_eq!(payload["observation"]["foreground_token"], json!("[21,\"process-b\"]"));
++    assert_eq!(payload["observation"]["snapshot_id"], json!("s123"));
++    assert_eq!(payload["tree"]["children"][0]["ref_id"], json!(ref_id));
++}
++
++#[test]
++fn checker_must_confirm_exact_ref_verb_literal_value_and_guard() {
++    let argv = rebuilt_argv("@s123:e1", &Action::SetValue("--literal".into())).unwrap();
++    assert_eq!(argv.iter().map(String::as_str).collect::<Vec<_>>(),
++               vec!["set-value", "@s123:e1", "--", "--literal"]);
++    let expected = json!({"snapshot_id": "s123", "window_id": "w-10"});
++    let successful = json!({"argv": argv, "guarded_against": expected});
++    let reply = |json: &Value| serde_json::to_vec(json).unwrap();
++    assert!(check_stdout(&reply(&successful), &argv, &expected).is_ok());
++    for (index, replacement) in [(0, "clear"), (1, "@s123:e2"), (3, "other-literal")] {
++        let mut changed = successful.clone();
++        changed["argv"][index] = json!(replacement);
++        assert!(check_stdout(&reply(&changed), &argv, &expected).is_err());
++        let request = json!({"action": {"argv": changed["argv"]}, "expected": expected});
++        assert!(expected_guard(&request, &argv).is_err());
++    }
++    let mut changed = successful.clone();
++    changed["guarded_against"]["window_id"] = json!("w-99");
++    assert!(check_stdout(&reply(&changed), &argv, &expected).is_err());
++    let mut claimed_delivery = successful.clone();
++    claimed_delivery["receipt"] = json!({"ok":true});
++    assert!(check_stdout(&reply(&claimed_delivery), &argv, &expected).is_err());
++}
++
++#[test]
++fn launcher_requires_trusted_absolute_paths() {
++    let checker = TrustedPythonChecker {
++        python: Path::new("python"),
++        script: Path::new("guard.py"),
++    };
++    assert!(checker.invoke(b"{}", Deadline::standard().unwrap()).is_err());
++}
++
++#[test]
++fn bounded_reply_can_echo_long_utf8_text() {
++    let text = "文".repeat(42 * 1024);
++    let argv = rebuilt_argv("@s123:e1", &Action::SetValue(text)).unwrap();
++    let expected = json!({"snapshot_id": "s123"});
++    let stdin = serde_json::to_vec(&json!({
++        "request": {"action": {"argv": argv}, "expected": expected},
++        "observation": {},
++        "tree": {},
++    }))
++    .unwrap();
++    let stdout = serde_json::to_vec(&json!({"argv": argv, "guarded_against": expected})).unwrap();
++    assert!(stdout.len() > 64 * 1024);
++    assert!(u64::try_from(stdout.len()).unwrap() <= checker_reply_limit(stdin.len()));
++    assert!(check_stdout(&stdout, &argv, &expected).is_ok());
++}
+diff --git a/crates/core/src/commands/mod.rs b/crates/core/src/commands/mod.rs
+index 556a21e..5e12115 100644
+--- a/crates/core/src/commands/mod.rs
++++ b/crates/core/src/commands/mod.rs
+@@ -19,6 +19,7 @@ pub mod find;
+ pub mod focus;
+ pub mod focus_window;
+ pub mod get;
++pub mod guarded_text_stdio;
+ pub mod helpers;
+ pub mod hover;
+ mod input_hold_policy;

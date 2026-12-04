@@ -1,0 +1,96 @@
+diff --git a/crates/core/src/commands/guarded_text_stdio.rs b/crates/core/src/commands/guarded_text_stdio.rs
+index a0d2d0f..fff648d 100644
+--- a/crates/core/src/commands/guarded_text_stdio.rs
++++ b/crates/core/src/commands/guarded_text_stdio.rs
+@@ -220,16 +220,17 @@ fn check_stdout(stdout: &[u8], argv: &[String], expected: &Value) -> Result<Valu
+ pub struct TrustedPythonChecker<'a> {
+     pub python: &'a Path,
+     pub script: &'a Path,
++    pub profile_observer: &'a Path,
+ }
+ 
+ impl TrustedPythonChecker<'_> {
+     pub fn validate_paths(&self) -> Result<(), AdapterError> {
+-        if [self.python, self.script]
++        if [self.python, self.script, self.profile_observer]
+             .iter()
+             .any(|path| !path.is_absolute() || !path.is_file())
+         {
+             return Err(AdapterError::policy_denied(
+-                "Trusted Python executable and checker script must be absolute files",
++                "Trusted Python, checker and profile observer must be absolute files",
+             ));
+         }
+         Ok(())
+@@ -242,6 +243,8 @@ impl TrustedPythonChecker<'_> {
+             .arg("-B")
+             .arg(self.script)
+             .arg("--check-stdin")
++            .arg("--profile-observer")
++            .arg(self.profile_observer)
+             .env_clear()
+             .env("PYTHONUTF8", "1")
+             .env("PYTHONNOUSERSITE", "1")
+diff --git a/crates/core/src/commands/guarded_text_stdio_tests.rs b/crates/core/src/commands/guarded_text_stdio_tests.rs
+index ba10d03..8513f30 100644
+--- a/crates/core/src/commands/guarded_text_stdio_tests.rs
++++ b/crates/core/src/commands/guarded_text_stdio_tests.rs
+@@ -88,6 +88,7 @@ fn launcher_requires_trusted_absolute_paths() {
+     let checker = TrustedPythonChecker {
+         python: Path::new("python"),
+         script: Path::new("guard.py"),
++        profile_observer: Path::new("probe"),
+     };
+     assert!(checker.invoke(b"{}", Deadline::standard().unwrap()).is_err());
+ }
+diff --git a/src/guarded_text_cli.rs b/src/guarded_text_cli.rs
+index 3caa905..d3d0dbe 100644
+--- a/src/guarded_text_cli.rs
++++ b/src/guarded_text_cli.rs
+@@ -35,6 +35,7 @@ pub(crate) fn command() -> Command {
+                 "AXScrollUpByPage action, with a trusted, read-only Python checker. ",
+                 "Read {request,profile} from stdin. The trusted caller must obtain profile ",
+                 "(app_version, app_build, locale, layout_id) independently of request.expected. ",
++                "The checker samples the running profile again under the interaction lease. ",
+                 "To select the original ref namespace, set AGENT_DESKTOP_SESSION and, for a ",
+                 "multi-agent session, AGENT_DESKTOP_AGENT_ID. Global CLI flags are unavailable.",
+             ),
+@@ -49,6 +50,11 @@ pub(crate) fn command() -> Command {
+                 .value_parser(value_parser!(PathBuf))
+                 .help("Trusted checker script, started with -B and --check-stdin"),
+         )
++        .arg(
++            Arg::new("profile-observer").long("profile-observer").required(true).value_name("ABSOLUTE_FILE")
++                .value_parser(value_parser!(PathBuf))
++                .help("Trusted read-only running-profile observer used inside the action lease"),
++        )
+ }
+ 
+ pub(crate) fn observe_command() -> Command {
+@@ -368,7 +374,9 @@ fn run(matches: &ArgMatches) -> Result<Value, AppError> {
+             .ok_or_else(|| AppError::invalid_input("Missing --python"))?;
+         let script = matches.get_one::<PathBuf>("checker")
+             .ok_or_else(|| AppError::invalid_input("Missing --checker"))?;
+-        let checker = TrustedPythonChecker { python, script };
++        let profile_observer = matches.get_one::<PathBuf>("profile-observer")
++            .ok_or_else(|| AppError::invalid_input("Missing --profile-observer"))?;
++        let checker = TrustedPythonChecker { python, script, profile_observer };
+         checker.validate_paths()?;
+         let packet = read_packet(std::io::stdin().lock())?;
+         Ok((checker, packet))
+@@ -632,9 +640,12 @@ mod tests {
+         assert_eq!(parsed.profile.observed().unwrap().app_version, "host-version");
+         assert_eq!(parsed.request["expected"]["app_version"], "v1");
+         assert!(read_packet(br#"{"request":{}}"#.as_slice()).is_err());
+-        assert!(command().try_get_matches_from([
+-            NAME, "--python", "/trusted/python", "--checker", "/trusted/script", "--headed",
+-        ]).is_err());
++        let mut cli = vec![NAME, "--python", "/trusted/python", "--checker", "/trusted/script"];
++        assert!(command().try_get_matches_from(cli.clone()).is_err());
++        cli.extend(["--profile-observer", "/trusted/profile"]);
++        assert!(command().try_get_matches_from(cli.clone()).is_ok());
++        cli.push("--headed");
++        assert!(command().try_get_matches_from(cli).is_err());
+     }
+ 
+     #[test]

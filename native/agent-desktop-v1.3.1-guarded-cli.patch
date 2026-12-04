@@ -1,0 +1,854 @@
+diff --git a/crates/core/src/actions/action_request.rs b/crates/core/src/actions/action_request.rs
+index 99a321c..7975ae6 100644
+--- a/crates/core/src/actions/action_request.rs
++++ b/crates/core/src/actions/action_request.rs
+@@ -13,6 +13,8 @@ pub struct ActionRequest {
+     pub(crate) verified_point: Option<Point>,
+     #[serde(skip)]
+     pub(crate) expected_process: Option<crate::ProcessIdentity>,
++    #[serde(skip)]
++    pub(crate) guarded_native_text: bool,
+ }
+ 
+ impl ActionRequest {
+@@ -31,6 +33,7 @@ impl ActionRequest {
+             timeout_ms: None,
+             verified_point: None,
+             expected_process: None,
++            guarded_native_text: false,
+         }
+     }
+ 
+@@ -41,6 +44,7 @@ impl ActionRequest {
+             timeout_ms: None,
+             verified_point: None,
+             expected_process: None,
++            guarded_native_text: false,
+         }
+     }
+ 
+@@ -51,6 +55,7 @@ impl ActionRequest {
+             timeout_ms: None,
+             verified_point: None,
+             expected_process: None,
++            guarded_native_text: false,
+         }
+     }
+ 
+@@ -73,6 +78,16 @@ impl ActionRequest {
+         self.verified_point.as_ref()
+     }
+ 
++    pub(crate) fn with_guarded_native_text(mut self) -> Self {
++        self.guarded_native_text = true;
++        self
++    }
++
++    /// A same-lease guarded write permits a single native text assignment.
++    pub fn guarded_native_text(&self) -> bool {
++        self.guarded_native_text
++    }
++
+     pub fn expected_process(&self) -> Option<&crate::ProcessIdentity> {
+         self.expected_process.as_ref()
+     }
+@@ -156,7 +171,11 @@ mod tests {
+             request.expected_process(),
+             Some(&crate::ProcessIdentity::new(42, "generation-1"))
+         );
+-        let json = serde_json::to_value(request).unwrap();
++        let request = request.with_guarded_native_text();
++        let json = serde_json::to_value(&request).unwrap();
+         assert!(json.get("expected_process").is_none());
++        assert!(request.guarded_native_text());
++        assert!(json.get("guarded_native_text").is_none());
++        assert!(!serde_json::from_value::<ActionRequest>(json).unwrap().guarded_native_text());
+     }
+ }
+diff --git a/crates/core/src/commands/execute_by_ref.rs b/crates/core/src/commands/execute_by_ref.rs
+index ab08f24..676e5a2 100644
+--- a/crates/core/src/commands/execute_by_ref.rs
++++ b/crates/core/src/commands/execute_by_ref.rs
+@@ -55,6 +55,7 @@ pub fn execute_with_timeout(
+         timeout_ms,
+         verified_point: None,
+         expected_process: None,
++        guarded_native_text: false,
+     };
+     execute_ref_action_with_context(
+         RefArgs {
+@@ -117,7 +118,7 @@ pub fn execute_guarded_text(
+     );
+     dispatch_resolved_landing_with_guard(
+         target,
+-        ActionRequest::headless(action),
++        ActionRequest::headless(action).with_guarded_native_text(),
+         &lease,
+         Some(&check),
+     )
+diff --git a/crates/core/src/commands/guarded_text_stdio.rs b/crates/core/src/commands/guarded_text_stdio.rs
+index ecceaab..1f29efe 100644
+--- a/crates/core/src/commands/guarded_text_stdio.rs
++++ b/crates/core/src/commands/guarded_text_stdio.rs
+@@ -8,6 +8,7 @@ use serde::Deserialize;
+ use serde_json::{Value, json};
+ 
+ use std::{
++    cell::RefCell,
+     io::{Read, Write},
+     path::Path,
+     process::{Child, Command, Stdio},
+@@ -49,35 +50,76 @@ pub fn foreground_token(foreground: &AppInfo) -> Result<String, AdapterError> {
+     Ok(json!([foreground.pid, instance]).to_string())
+ }
+ 
+-/// Run the existing guarded core action with a synchronous stdio check.
+-/// `invoke_checker` is supplied by the host and must call its fixed trusted
+-/// checker with the bytes as stdin, returning successful stdout within the
+-/// supplied deadline. The checker must be read-only and must not invoke
+-/// another agent-desktop action or take another interaction lease.
++/// Result of one successful native execution and the checker reply that
++/// authorized it inside the same interaction lease.
++#[derive(serde::Serialize)]
++pub struct ConfirmedGuardedText {
++    #[serde(flatten)]
++    pub action_result: ActionResult,
++    pub guarded_against: Value,
++}
++
++/// Run a guarded core action with a synchronous stdio check.
+ pub fn execute(
+     args: GuardedTextStdioArgs<'_>,
+     adapter: &dyn PlatformAdapter,
+     context: &CommandContext,
+     invoke_checker: impl Fn(&[u8], Deadline) -> Result<Vec<u8>, AdapterError>,
+ ) -> Result<ActionResult, AppError> {
++    execute_confirmed(args, adapter, context, invoke_checker).map(|result| result.action_result)
++}
++
++/// As `execute`, also return the guard verified by the checker. The checker
++/// must be read-only and must not start another desktop action or lease.
++/// It must return successful stdout within the supplied deadline.
++pub fn execute_confirmed(
++    args: GuardedTextStdioArgs<'_>,
++    adapter: &dyn PlatformAdapter,
++    context: &CommandContext,
++    invoke_checker: impl Fn(&[u8], Deadline) -> Result<Vec<u8>, AdapterError>,
++) -> Result<ConfirmedGuardedText, AppError> {
+     let GuardedTextStdioArgs {
+         ref_id,
+         action,
+         request,
+         profile,
+     } = args;
+-    execute_guarded_text(ref_id, action, adapter, context, |observed| {
++    let argv = rebuilt_argv(ref_id, &action)?;
++    let expected = expected_guard(request, &argv)?;
++    let confirmed = RefCell::new(None);
++    let action_result = execute_guarded_text(ref_id, action, adapter, context, |observed| {
++        if confirmed.borrow().is_some() {
++            return Err(AdapterError::internal("Guarded text checker invoked more than once"));
++        }
+         let input = envelope(request, &profile, &observed)?;
+-        let argv = rebuilt_argv(observed.ref_id, observed.action)?;
+-        let expected = expected_guard(request, &argv)?;
++        let live_argv = rebuilt_argv(observed.ref_id, observed.action)?;
++        if live_argv != argv {
++            return Err(AdapterError::policy_denied("Live guarded text action differs from the request"));
++        }
+         let stdin = serde_json::to_vec(&input).map_err(|_| {
+             AdapterError::internal("Could not encode the guarded text observation")
+         })?;
+         observed.deadline.ensure_remaining()?;
+         let stdout = invoke_checker(&stdin, observed.deadline)?;
+         observed.deadline.ensure_remaining()?;
+-        check_stdout(&stdout, &argv, expected)
+-    })
++        *confirmed.borrow_mut() = Some(check_stdout(&stdout, &live_argv, expected)?);
++        Ok(())
++    })?;
++    let guarded_against = confirmed.into_inner().ok_or_else(|| {
++        AdapterError::internal("Guarded text execution did not retain a checker confirmation")
++            .with_disposition(action_result.disposition())
++    })?;
++    Ok(ConfirmedGuardedText { action_result, guarded_against })
++}
++
++/// Check only wire/action agreement before creating a desktop adapter.
++/// The actual target and expected state are checked again within the lease.
++pub fn validate_request_action(
++    ref_id: &str,
++    action: &Action,
++    request: &Value,
++) -> Result<(), AdapterError> {
++    expected_guard(request, &rebuilt_argv(ref_id, action)?).map(|_| ())
+ }
+ 
+ fn envelope(
+@@ -154,7 +196,7 @@ fn expected_guard<'a>(request: &'a Value, argv: &[String]) -> Result<&'a Value,
+         .ok_or_else(|| AdapterError::policy_denied("The guarded text request has no expected fields"))
+ }
+ 
+-fn check_stdout(stdout: &[u8], argv: &[String], expected: &Value) -> Result<(), AdapterError> {
++fn check_stdout(stdout: &[u8], argv: &[String], expected: &Value) -> Result<Value, AdapterError> {
+     let checked: CheckedText = serde_json::from_slice(stdout).map_err(|_| {
+         AdapterError::policy_denied("Trusted text checker returned an invalid response")
+     })?;
+@@ -163,7 +205,7 @@ fn check_stdout(stdout: &[u8], argv: &[String], expected: &Value) -> Result<(),
+             "Trusted text checker did not confirm this ref, operation, value and guard",
+         ));
+     }
+-    Ok(())
++    Ok(checked.guarded_against)
+ }
+ 
+ /// An approved external checker. The executable and script are fixed by the
+@@ -175,7 +217,7 @@ pub struct TrustedPythonChecker<'a> {
+ }
+ 
+ impl TrustedPythonChecker<'_> {
+-    pub fn invoke(&self, input: &[u8], deadline: Deadline) -> Result<Vec<u8>, AdapterError> {
++    pub fn validate_paths(&self) -> Result<(), AdapterError> {
+         if [self.python, self.script]
+             .iter()
+             .any(|path| !path.is_absolute() || !path.is_file())
+@@ -184,6 +226,11 @@ impl TrustedPythonChecker<'_> {
+                 "Trusted Python executable and checker script must be absolute files",
+             ));
+         }
++        Ok(())
++    }
++
++    pub fn invoke(&self, input: &[u8], deadline: Deadline) -> Result<Vec<u8>, AdapterError> {
++        self.validate_paths()?;
+         deadline.ensure_remaining()?;
+         let mut child = Command::new(self.python)
+             .arg("-B")
+diff --git a/crates/core/src/commands/guarded_text_stdio_tests.rs b/crates/core/src/commands/guarded_text_stdio_tests.rs
+index 9ff1d39..ba10d03 100644
+--- a/crates/core/src/commands/guarded_text_stdio_tests.rs
++++ b/crates/core/src/commands/guarded_text_stdio_tests.rs
+@@ -67,7 +67,7 @@ fn checker_must_confirm_exact_ref_verb_literal_value_and_guard() {
+     let expected = json!({"snapshot_id": "s123", "window_id": "w-10"});
+     let successful = json!({"argv": argv, "guarded_against": expected});
+     let reply = |json: &Value| serde_json::to_vec(json).unwrap();
+-    assert!(check_stdout(&reply(&successful), &argv, &expected).is_ok());
++    assert_eq!(check_stdout(&reply(&successful), &argv, &expected).unwrap(), expected);
+     for (index, replacement) in [(0, "clear"), (1, "@s123:e2"), (3, "other-literal")] {
+         let mut changed = successful.clone();
+         changed["argv"][index] = json!(replacement);
+diff --git a/crates/core/src/context/mod.rs b/crates/core/src/context/mod.rs
+index 51f0411..107ae63 100644
+--- a/crates/core/src/context/mod.rs
++++ b/crates/core/src/context/mod.rs
+@@ -219,6 +219,7 @@ impl CommandContext {
+             timeout_ms: None,
+             verified_point: None,
+             expected_process: None,
++            guarded_native_text: false,
+         }
+     }
+ 
+diff --git a/crates/macos/src/actions/chain/chain_defs.rs b/crates/macos/src/actions/chain/chain_defs.rs
+index d60d8e8..ba905c3 100644
+--- a/crates/macos/src/actions/chain/chain_defs.rs
++++ b/crates/macos/src/actions/chain/chain_defs.rs
+@@ -110,6 +110,12 @@ mod imp {
+         continue_after_unverified_delivery: false,
+     };
+ 
++    pub(crate) static NATIVE_TEXT_VALUE_CHAIN: ChainDef = ChainDef {
++        steps: &[ChainStep::SetTextValue { attr: "AXValue" }],
++        suggestion: "Target a textfield with a natively settable accessibility value.",
++        continue_after_unverified_delivery: false,
++    };
++
+     pub(crate) static CLEAR_CHAIN: ChainDef = ChainDef {
+         steps: &[
+             ChainStep::FocusThenClearByKeyboard,
+@@ -218,6 +224,7 @@ mod imp {}
+ 
+ #[cfg(target_os = "macos")]
+ pub(crate) use imp::{
+-    CLEAR_CHAIN, COLLAPSE_CHAIN, EXPAND_CHAIN, FOCUS_CHAIN, RIGHT_CLICK_CHAIN, SCROLL_TO_CHAIN,
++    CLEAR_CHAIN, COLLAPSE_CHAIN, EXPAND_CHAIN, FOCUS_CHAIN, NATIVE_TEXT_VALUE_CHAIN,
++    RIGHT_CLICK_CHAIN, SCROLL_TO_CHAIN,
+     SEMANTIC_CLICK_CHAIN, SET_VALUE_CHAIN, click_chain, double_click, triple_click,
+ };
+diff --git a/crates/macos/src/actions/chain/chain_step.rs b/crates/macos/src/actions/chain/chain_step.rs
+index 417f2d3..391b969 100644
+--- a/crates/macos/src/actions/chain/chain_step.rs
++++ b/crates/macos/src/actions/chain/chain_step.rs
+@@ -12,6 +12,9 @@ pub(crate) enum ChainStep {
+     SetDynamic {
+         attr: &'static str,
+     },
++    SetTextValue {
++        attr: &'static str,
++    },
+     IncrementToDynamic,
+     FocusThenClearByKeyboard,
+     CustomWithDeadline {
+diff --git a/crates/macos/src/actions/chain/chain_step_exec.rs b/crates/macos/src/actions/chain/chain_step_exec.rs
+index 0cc1d57..003455c 100644
+--- a/crates/macos/src/actions/chain/chain_step_exec.rs
++++ b/crates/macos/src/actions/chain/chain_step_exec.rs
+@@ -35,7 +35,7 @@ mod imp {
+                 }
+             }
+ 
+-            ChainStep::SetDynamic { attr } => {
++            ChainStep::SetDynamic { attr } | ChainStep::SetTextValue { attr } => {
+                 let value = match ctx.dynamic_value {
+                     Some(v) => v,
+                     None => return Ok(DeliveryOutcome::NotDelivered),
+@@ -44,7 +44,8 @@ mod imp {
+                 if !ax_helpers::is_attr_settable(el, attr, ctx.deadline)? {
+                     return Ok(DeliveryOutcome::NotDelivered);
+                 }
+-                set_dynamic_verified(el, attr, value, ctx.deadline)
++                let coerce = matches!(step, ChainStep::SetDynamic { .. });
++                set_dynamic_verified(el, attr, value, coerce, ctx.deadline)
+             }
+ 
+             ChainStep::IncrementToDynamic => match ctx.dynamic_value {
+diff --git a/crates/macos/src/actions/chain/chain_tests.rs b/crates/macos/src/actions/chain/chain_tests.rs
+index c8f039d..ccd68ca 100644
+--- a/crates/macos/src/actions/chain/chain_tests.rs
++++ b/crates/macos/src/actions/chain/chain_tests.rs
+@@ -40,6 +40,10 @@ fn click_and_clear_prefer_physical_delivery_when_policy_allows_it() {
+             count: 1
+         })
+     ));
++    assert!(matches!(
++        crate::actions::chain::chain_defs::NATIVE_TEXT_VALUE_CHAIN.steps,
++        &[ChainStep::SetTextValue { attr: "AXValue" }]
++    ));
+     assert!(matches!(
+         crate::actions::chain::chain_defs::CLEAR_CHAIN.steps.first(),
+         Some(ChainStep::FocusThenClearByKeyboard)
+diff --git a/crates/macos/src/actions/chain/chain_value_write.rs b/crates/macos/src/actions/chain/chain_value_write.rs
+index 1fff7b9..ce81bef 100644
+--- a/crates/macos/src/actions/chain/chain_value_write.rs
++++ b/crates/macos/src/actions/chain/chain_value_write.rs
+@@ -9,10 +9,11 @@ mod imp {
+         element: &AXElement,
+         attribute: &str,
+         value: &str,
++        coerce: bool,
+         deadline: Deadline,
+     ) -> Result<DeliveryOutcome, AdapterError> {
+         prepare(element, deadline)?;
+-        let uncertain = if attribute == "AXValue" {
++        let uncertain = if coerce && attribute == "AXValue" {
+             ax_helpers::set_ax_value_coerced(element, value, deadline).err()
+         } else {
+             ax_helpers::set_ax_string_or_err(element, attribute, value, deadline).err()
+diff --git a/crates/macos/src/actions/chain/mod.rs b/crates/macos/src/actions/chain/mod.rs
+index 811e983..a77c1e9 100644
+--- a/crates/macos/src/actions/chain/mod.rs
++++ b/crates/macos/src/actions/chain/mod.rs
+@@ -121,7 +121,7 @@ mod imp {
+         match step {
+             ChainStep::Action(name) => name,
+             ChainStep::SetBool { attr, .. } => attr,
+-            ChainStep::SetDynamic { attr } => attr,
++            ChainStep::SetDynamic { attr } | ChainStep::SetTextValue { attr } => attr,
+             ChainStep::IncrementToDynamic => "IncrementToDynamic",
+             ChainStep::FocusThenClearByKeyboard => "FocusThenClearByKeyboard",
+             ChainStep::CustomWithDeadline { label, .. } => label,
+diff --git a/crates/macos/src/actions/dispatch.rs b/crates/macos/src/actions/dispatch.rs
+index 6255f60..9a0976a 100644
+--- a/crates/macos/src/actions/dispatch.rs
++++ b/crates/macos/src/actions/dispatch.rs
+@@ -62,9 +62,14 @@ mod imp {
+             }
+ 
+             Action::SetValue(val) => {
++                let chain = if request.guarded_native_text() {
++                    &chain_defs::NATIVE_TEXT_VALUE_CHAIN
++                } else {
++                    &chain_defs::SET_VALUE_CHAIN
++                };
+                 steps.extend(run_chain(
+                     el,
+-                    &chain_defs::SET_VALUE_CHAIN,
++                    chain,
+                     Some(val),
+                     request,
+                     deadline,
+@@ -176,9 +181,14 @@ mod imp {
+             }
+ 
+             Action::Clear => {
++                let chain = if request.guarded_native_text() {
++                    &chain_defs::NATIVE_TEXT_VALUE_CHAIN
++                } else {
++                    &chain_defs::CLEAR_CHAIN
++                };
+                 steps.extend(run_chain(
+                     el,
+-                    &chain_defs::CLEAR_CHAIN,
++                    chain,
+                     Some(""),
+                     request,
+                     deadline,
+diff --git a/src/guarded_text_cli.rs b/src/guarded_text_cli.rs
+new file mode 100644
+index 0000000..286c4f5
+--- /dev/null
++++ b/src/guarded_text_cli.rs
+@@ -0,0 +1,405 @@
++use agent_desktop_core::{
++    Action, AdapterError, AppError, Deadline, ErrorCode, Rect, SystemOps,
++    commands::guarded_text_stdio::{
++        self, ConfirmedGuardedText, GuardedTextStdioArgs, ObservedTextProfile, TrustedPythonChecker,
++    },
++    context::CommandContext,
++    refs::validate_ref_id,
++    session::resolve_active_session,
++};
++use clap::{Arg, ArgMatches, Command, value_parser};
++use serde::{Deserialize, Serialize};
++use serde_json::Value;
++use std::{
++    ffi::{OsStr, OsString},
++    io::Read,
++    path::PathBuf,
++    process::ExitCode,
++};
++
++const NAME: &str = "guarded-text";
++const MAX_PACKET_BYTES: u64 = 4 * 1024 * 1024;
++const MAX_TEXT_BYTES: usize = 128 * 1024;
++
++pub(crate) fn command() -> Command {
++    Command::new(NAME)
++        .about("Perform one headless, independently guarded macOS accessibility text write")
++        .long_about(
++            concat!(
++                "Run one window-scoped SetValue or clear with a trusted, read-only Python checker. ",
++                "Read {request,profile} from stdin. The trusted caller must obtain profile ",
++                "(app_version, app_build, locale, layout_id) independently of request.expected. ",
++                "To select the original ref namespace, set AGENT_DESKTOP_SESSION and, for a ",
++                "multi-agent session, AGENT_DESKTOP_AGENT_ID. Global CLI flags are unavailable.",
++            ),
++        )
++        .arg(
++            Arg::new("python").long("python").required(true).value_name("ABSOLUTE_FILE")
++                .value_parser(value_parser!(PathBuf))
++                .help("Trusted Python executable"),
++        )
++        .arg(
++            Arg::new("checker").long("checker").required(true).value_name("ABSOLUTE_FILE")
++                .value_parser(value_parser!(PathBuf))
++                .help("Trusted checker script, started with -B and --check-stdin"),
++        )
++}
++
++/// Run before the normal cursor/permission helpers. Parsing a guarded command,
++/// including its help and error paths, cannot initialize a desktop adapter.
++pub(crate) fn route(args: &[OsString]) -> Option<ExitCode> {
++    let args = args.get(1..)?;
++    let first = args.first()?.as_os_str();
++    if args.len() == 1 && (first == "--help" || first == "-h" || first == "help") {
++        return Some(match crate::root_command().print_help() {
++            Ok(()) => ExitCode::SUCCESS,
++            Err(error) => crate::report_output_failure(error),
++        });
++    }
++    if first == "help" && args.get(1).map(OsString::as_os_str) == Some(OsStr::new(NAME)) {
++        return Some(match crate::root_command().try_get_matches_from(
++            std::iter::once(OsStr::new("agent-desktop")).chain(args.iter().map(OsString::as_os_str)),
++        ) {
++            Err(error) => crate::report_parse_failure(error),
++            Ok(_) => refuse("Use guarded-text --help"),
++        });
++    }
++    if first == NAME {
++        return Some(match command().try_get_matches_from(args.iter().cloned()) {
++            Ok(matches) => crate::finish(NAME, run(&matches)),
++            Err(error) => crate::report_parse_failure(error),
++        });
++    }
++    if args.iter().any(|arg| arg.as_os_str() == OsStr::new(NAME))
++        && crate::diagnostic::clap_command_name(args.iter().map(|arg| arg.to_string_lossy().into_owned())) == NAME
++    {
++        return Some(refuse("Use guarded-text as the first argument, without global options"));
++    }
++    None
++}
++
++fn refuse(message: &str) -> ExitCode {
++    crate::finish(NAME, Err(crate::pre_dispatch_error(AppError::invalid_input(message))))
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Packet {
++    request: Value,
++    profile: Profile,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Profile {
++    app_version: String,
++    app_build: String,
++    locale: String,
++    layout_id: String,
++}
++
++impl Profile {
++    fn observed(&self) -> Result<ObservedTextProfile<'_>, AppError> {
++        if [&self.app_version, &self.app_build, &self.locale, &self.layout_id]
++            .iter().any(|value| value.trim().is_empty() || value.contains('\0'))
++        {
++            return Err(AppError::invalid_input(
++                "Guarded text requires all four independently observed profile fields",
++            ));
++        }
++        Ok(ObservedTextProfile {
++            app_version: &self.app_version,
++            app_build: &self.app_build,
++            locale: &self.locale,
++            layout_id: &self.layout_id,
++        })
++    }
++}
++
++fn read_packet(input: impl Read) -> Result<Packet, AppError> {
++    let mut bytes = Vec::new();
++    input.take(MAX_PACKET_BYTES + 1).read_to_end(&mut bytes)
++        .map_err(|_| AppError::invalid_input("Could not read guarded text JSON from stdin"))?;
++    if bytes.len() as u64 > MAX_PACKET_BYTES {
++        return Err(AppError::invalid_input("Guarded text JSON exceeds 4 MiB"));
++    }
++    serde_json::from_slice(&bytes)
++        .map_err(|_| AppError::invalid_input("Expected one stdin JSON object with request and profile"))
++}
++
++fn text(value: &Value) -> Option<&str> {
++    value.as_str().filter(|value| !value.trim().is_empty() && !value.contains('\0'))
++}
++
++fn exact_fields(value: &Value, fields: &[&str]) -> bool {
++    value.as_object().is_some_and(|object| {
++        object.len() == fields.len() && fields.iter().all(|field| object.contains_key(*field))
++    })
++}
++
++// These checks validate the packet before native observation. The trusted
++// checker still evaluates the selectors and business conditions on the live tree.
++fn selector_shape(value: &Value, allow_anchor: bool) -> bool {
++    value.as_object().is_some_and(|fields| {
++        fields.len() > 1 && text(&value["role"]).is_some()
++            && fields.iter().all(|(key, value)| match key.as_str() {
++                "role" | "name" | "native_id" | "description" => text(value).is_some(),
++                "parent" | "ancestor" | "child" if allow_anchor => selector_shape(value, false),
++                _ => false,
++            })
++    })
++}
++
++fn precondition_shape(value: &Value) -> bool {
++    if !value.as_object().is_some_and(|fields| fields.keys().all(|key| matches!(key.as_str(),
++        "op" | "surface" | "control_id" | "selector" | "predicate" | "step_id" | "expected"
++    ))) || value["op"].as_str() != Some("require")
++        || value["surface"].as_str() != Some("window")
++        || text(&value["control_id"]).is_none()
++        || !selector_shape(&value["selector"], true)
++        || value.get("step_id").is_some_and(|id| text(id).is_none())
++    {
++        return false;
++    }
++    match (value["predicate"].as_str(), value.get("expected")) {
++        (Some("present" | "absent" | "visible"), None) => true,
++        (Some("value_equals"), Some(expected)) => !expected.is_array() && !expected.is_object(),
++        (Some("state_equals"), Some(expected)) => expected.as_object().is_some_and(|fields| {
++            !fields.is_empty() && fields.iter().all(|(key, flag)| !key.trim().is_empty() && flag.is_boolean())
++        }),
++        _ => false,
++    }
++}
++
++fn parse_action(request: &Value) -> Result<(&str, Action), AppError> {
++    let malformed = || AppError::invalid_input("Invalid protocol 1 guarded text request");
++    if !exact_fields(request, &["protocol", "op", "app", "bundle_id", "window_id", "expected", "action"])
++        || request["protocol"].as_u64() != Some(1)
++        || request["op"].as_str() != Some("dispatch_semantic")
++        || !exact_fields(&request["action"], &["argv", "binding"])
++    {
++        return Err(malformed());
++    }
++    let app = text(&request["app"]).ok_or_else(malformed)?;
++    let bundle = text(&request["bundle_id"]).ok_or_else(malformed)?;
++    let window = text(&request["window_id"])
++        .and_then(|value| value.strip_prefix("w-").map(|id| (value, id)))
++        .filter(|(_, id)| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
++        .map(|(value, _)| value)
++        .ok_or_else(malformed)?;
++    let expected = &request["expected"];
++    if !expected.as_object().is_some_and(|object| object.keys().all(|field| matches!(
++        field.as_str(),
++        "app" | "bundle_id" | "window_id" | "window_frame" | "process_instance" | "pid"
++            | "foreground_token" | "snapshot_id" | "app_version" | "app_build" | "locale"
++            | "layout_id" | "semantic_target" | "preconditions"
++    ))) || expected["app"].as_str() != Some(app)
++        || expected["bundle_id"].as_str() != Some(bundle)
++        || expected["window_id"].as_str() != Some(window)
++        || ["process_instance", "foreground_token", "snapshot_id", "app_version", "app_build", "locale", "layout_id"]
++            .iter().any(|field| text(&expected[*field]).is_none())
++        || expected.get("pid").is_some_and(|pid| !pid.as_u64().is_some_and(|pid| pid > 0 && pid <= u64::from(u32::MAX)))
++        || expected.get("preconditions").is_some_and(|checks| {
++            !checks.as_array().is_some_and(|checks| !checks.is_empty() && checks.iter().all(precondition_shape))
++        })
++    {
++        return Err(malformed());
++    }
++    let foreground = expected["foreground_token"].as_str()
++        .and_then(|token| serde_json::from_str::<(u32, String)>(token).ok());
++    if !foreground.is_some_and(|(pid, instance)| pid > 0 && !instance.trim().is_empty()) {
++        return Err(malformed());
++    }
++    let frame = &expected["window_frame"];
++    if !exact_fields(frame, &["x", "y", "width", "height"]) {
++        return Err(malformed());
++    }
++    let frame = Rect {
++        x: frame["x"].as_f64().ok_or_else(malformed)?,
++        y: frame["y"].as_f64().ok_or_else(malformed)?,
++        width: frame["width"].as_f64().ok_or_else(malformed)?,
++        height: frame["height"].as_f64().ok_or_else(malformed)?,
++    };
++    if frame.width <= 0.0 || frame.height <= 0.0 || frame.validate().is_err() {
++        return Err(malformed());
++    }
++
++    let binding = &request["action"]["binding"];
++    let operation = binding["operation"].as_str().ok_or_else(malformed)?;
++    let target = &expected["semantic_target"];
++    let target_fields = ["control_id", "selector", "fresh_ref", "required_ax_action", "operation"];
++    let ref_id = text(&binding["fresh_ref"]).ok_or_else(malformed)?;
++    validate_ref_id(ref_id).map_err(|_| malformed())?;
++    let source_snapshot = ref_id.strip_prefix('@').and_then(|id| id.rsplit_once(":e"))
++        .map(|(snapshot, _)| snapshot);
++    if text(&binding["control_id"]).is_none()
++        || binding["selector"]["role"].as_str() != Some("textfield")
++        || !selector_shape(&binding["selector"], true)
++        || binding["required_ax_action"].as_str() != Some("SetValue")
++        || source_snapshot != expected["snapshot_id"].as_str()
++        || !exact_fields(target, &target_fields)
++        || target_fields.iter().any(|field| target[*field] != binding[*field])
++    {
++        return Err(malformed());
++    }
++    let action = match operation {
++        "set_value" if binding.as_object().is_some_and(|object| object.len() == 6) => {
++            let value = binding["value"].as_str()
++                .filter(|value| !value.is_empty() && !value.contains('\0') && value.len() <= MAX_TEXT_BYTES)
++                .ok_or_else(malformed)?;
++            Action::SetValue(value.to_owned())
++        }
++        "clear" if exact_fields(binding, &target_fields) => Action::Clear,
++        _ => return Err(malformed()),
++    };
++    guarded_text_stdio::validate_request_action(ref_id, &action, request)
++        .map_err(|_| malformed())?;
++    Ok((ref_id, action))
++}
++
++fn run(matches: &ArgMatches) -> Result<Value, AppError> {
++    let setup = || {
++        let python = matches.get_one::<PathBuf>("python")
++            .ok_or_else(|| AppError::invalid_input("Missing --python"))?;
++        let script = matches.get_one::<PathBuf>("checker")
++            .ok_or_else(|| AppError::invalid_input("Missing --checker"))?;
++        let checker = TrustedPythonChecker { python, script };
++        checker.validate_paths()?;
++        let packet = read_packet(std::io::stdin().lock())?;
++        Ok((checker, packet))
++    };
++    let (checker, packet) = setup().map_err(crate::pre_dispatch_error)?;
++    let profile = packet.profile.observed().map_err(crate::pre_dispatch_error)?;
++    let (ref_id, action) = parse_action(&packet.request).map_err(crate::pre_dispatch_error)?;
++    if [
++        ("app_version", profile.app_version), ("app_build", profile.app_build),
++        ("locale", profile.locale), ("layout_id", profile.layout_id),
++    ].iter().any(|(field, actual)| packet.request["expected"][*field].as_str() != Some(*actual)) {
++        return Err(AppError::invalid_input(
++            "Independently observed profile does not match the guarded request",
++        ));
++    }
++    let context = headless_context().map_err(crate::pre_dispatch_error)?;
++    let adapter = crate::build_adapter();
++    let permissions = Deadline::standard()
++        .and_then(|deadline| adapter.permission_report(deadline))
++        .map_err(|error| crate::pre_dispatch_error(error.into()))?;
++    if permissions.accessibility_denied() {
++        return Err(crate::pre_dispatch_error(AdapterError::new(
++            ErrorCode::PermDenied, "Accessibility permission not granted",
++        ).into()));
++    }
++    let confirmed = guarded_text_stdio::execute_confirmed(
++        GuardedTextStdioArgs { ref_id, action, request: &packet.request, profile },
++        &adapter,
++        &context,
++        |input, deadline| checker.invoke(input, deadline),
++    )?;
++    success_data(confirmed)
++}
++
++fn headless_context() -> Result<CommandContext, AppError> {
++    if !cfg!(target_os = "macos") {
++        return Err(AppError::invalid_input("guarded-text is only supported on macOS"));
++    }
++    agent_desktop_core::validate_state_root_env()?;
++    let session = resolve_active_session(None, std::env::var("AGENT_DESKTOP_SESSION").ok().as_deref())?;
++    let context = CommandContext::new(session, None, false)?.with_headed(false)
++        .with_agent_id(std::env::var("AGENT_DESKTOP_AGENT_ID").ok())?;
++    if context.multi_agent() && context.agent_id().is_none() {
++        return Err(AppError::invalid_input(
++            "Multi-agent sessions require AGENT_DESKTOP_AGENT_ID for guarded-text",
++        ));
++    }
++    Ok(context)
++}
++
++fn success_data(confirmed: ConfirmedGuardedText) -> Result<Value, AppError> {
++    #[derive(Serialize)]
++    struct Reply {
++        #[serde(flatten)]
++        confirmed: ConfirmedGuardedText,
++        window_scoped: bool,
++        screenshot_calls: u8,
++    }
++    let disposition = confirmed.action_result.disposition();
++    // The fixed core branch requires a window-scoped ref and bypasses all
++    // screenshot/visual-debug paths. The trusted checker must be read-only.
++    serde_json::to_value(Reply { confirmed, window_scoped: true, screenshot_calls: 0 })
++        .map_err(|_| AdapterError::internal("Could not encode the native guarded text result")
++            .with_disposition(disposition).into())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn request() -> Value {
++        let binding = json!({
++            "control_id": "fixture.text", "selector": {"role": "textfield", "name": "search"},
++            "fresh_ref": "@s123:e1", "required_ax_action": "SetValue", "operation": "clear",
++        });
++        json!({
++            "protocol": 1, "op": "dispatch_semantic", "app": "Fixture", "bundle_id": "example.fixture",
++            "window_id": "w-10",
++            "expected": {
++                "app": "Fixture", "bundle_id": "example.fixture", "window_id": "w-10",
++                "window_frame": {"x": 1, "y": 3, "width": 120, "height": 100},
++                "process_instance": "fixture-target", "foreground_token": "[11,\"fixture-front\"]",
++                "snapshot_id": "s123", "app_version": "v1", "app_build": "b1", "locale": "zh-Hans",
++                "layout_id": "home", "semantic_target": binding,
++            },
++            "action": {"argv": ["clear", "@s123:e1"], "binding": binding},
++        })
++    }
++
++    #[test]
++    fn preflight_guards_exact_ref_and_literal_value_without_desktop() {
++        let mut request = request();
++        assert!(matches!(parse_action(&request).unwrap(), ("@s123:e1", Action::Clear)));
++        request["action"]["binding"]["operation"] = json!("set_value");
++        request["expected"]["semantic_target"]["operation"] = json!("set_value");
++        request["action"]["binding"]["value"] = json!("--literal");
++        request["action"]["argv"] = json!(["set-value", "@s123:e1", "--", "--literal"]);
++        assert!(matches!(parse_action(&request).unwrap().1, Action::SetValue(value) if value == "--literal"));
++        request["action"]["argv"] = json!(["set-value", "@s123:e1", "--literal"]);
++        assert!(parse_action(&request).is_err());
++        request["action"]["argv"] = json!(["set-value", "@s123:e1", "--", "--literal"]);
++        request["expected"]["snapshot_id"] = json!("s456");
++        assert!(parse_action(&request).is_err());
++
++        let mut request = self::request();
++        request["expected"]["preconditions"] = json!([{"op": "require", "surface": "window"}]);
++        assert!(parse_action(&request).is_err());
++    }
++
++    #[test]
++    fn profile_has_an_independent_input_and_help_cannot_request_headed() {
++        let packet = json!({
++            "request": request(),
++            "profile": {"app_version": "host-version", "app_build": "host-build",
++                        "locale": "host-locale", "layout_id": "host-layout"},
++        }).to_string();
++        let parsed = read_packet(packet.as_bytes()).unwrap();
++        assert_eq!(parsed.profile.observed().unwrap().app_version, "host-version");
++        assert_eq!(parsed.request["expected"]["app_version"], "v1");
++        assert!(read_packet(br#"{"request":{}}"#.as_slice()).is_err());
++        assert!(command().try_get_matches_from([
++            NAME, "--python", "/trusted/python", "--checker", "/trusted/script", "--headed",
++        ]).is_err());
++    }
++
++    #[test]
++    fn success_uses_formal_action_result_and_confirmed_guard() {
++        let reported = success_data(ConfirmedGuardedText {
++            action_result: agent_desktop_core::ActionResult::delivered_unverified("clear"),
++            guarded_against: json!({"app": "Fixture"}),
++        }).unwrap();
++        assert_eq!(reported["action"], json!("clear"));
++        assert_eq!(reported["disposition"]["delivery"], json!("delivered_unverified"));
++        assert_eq!(reported["guarded_against"], json!({"app": "Fixture"}));
++        assert_eq!(reported["window_scoped"], json!(true));
++        assert_eq!(reported["screenshot_calls"], json!(0));
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 0a4ca6d..a4b88c4 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -6,6 +6,7 @@ mod cli_args;
+ mod command_policy;
+ mod diagnostic;
+ mod dispatch;
++mod guarded_text_cli;
+ mod mcp;
+ mod visual_debug;
+ 
+@@ -33,6 +34,10 @@ use std::process::ExitCode;
+ const EXIT_INVALID_ARGS: u8 = 2;
+ 
+ fn main() -> ExitCode {
++    let args = std::env::args_os().collect::<Vec<_>>();
++    if let Some(code) = guarded_text_cli::route(&args) {
++        return code;
++    }
+     let code = run_command();
+     #[cfg(target_os = "linux")]
+     agent_desktop_linux::end_input_session();
+@@ -121,9 +126,11 @@ fn run() -> ExitCode {
+     )
+ }
+ 
+-/// The parsed command tree: every `Commands` variant plus `mcp`, which serves them.
++/// The normal commands and the standalone MCP and guarded-text transports.
+ fn root_command() -> clap::Command {
+-    Cli::command().subcommand(mcp::command())
++    Cli::command()
++        .subcommand(mcp::command())
++        .subcommand(guarded_text_cli::command())
+ }
+ 
+ fn report_parse_failure(e: clap::Error) -> ExitCode {
+@@ -138,7 +145,9 @@ fn report_parse_failure(e: clap::Error) -> ExitCode {
+     }
+     let summary = diagnostic::clap_error_summary(&e.to_string());
+     let error = AppError::invalid_input(diagnostic::bounded_text(&summary, 512));
+-    let command_name = diagnostic::clap_command_name(std::env::args().skip(1));
++    let command_name = diagnostic::clap_command_name(
++        std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()),
++    );
+     if let Err(write_err) = emit_response(&Response::err(
+         &command_name,
+         ErrorPayload::from_app_error(&error),

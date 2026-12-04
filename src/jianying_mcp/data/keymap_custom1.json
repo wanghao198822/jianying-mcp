@@ -1,0 +1,389 @@
+{
+  "name": "Custom1",
+  "profile_meta": {
+    "title": "AI-Full-Custom1（基于现行 FCPX 预设零改动继承 92 键 + 零冲突解锁 30 项原厂隐藏动作）",
+    "base_preset": "Final Cut Pro X (index=0)",
+    "target_index": 2,
+    "total_command_ids": 123,
+    "note": "JSON 中的 Ctrl=⌘Command，Alt=⌥Option，Shift=⇧Shift，Meta=⌃Control"
+  },
+  "sequence": {
+    "activeSpeedControl": [
+      "Ctrl+R"
+    ],
+    "addAIPendingSegment": [
+      "Alt+C"
+    ],
+    "addBasicKeyframe": [
+      "Shift+Alt+K"
+    ],
+    "addKeyframe": [
+      "Shift+LeftMouseButton"
+    ],
+    "adsorb": [
+      "N"
+    ],
+    "agentToggleInput": [
+      "Alt+Space"
+    ],
+    "autoWrap": [
+      "Alt+LeftMouseButton"
+    ],
+    "backwardSelect": [
+      "]",
+      "】"
+    ],
+    "batchCut": [
+      "Ctrl+Shift+B"
+    ],
+    "cancelRangeSelect": [
+      "Alt+X"
+    ],
+    "closeDialog": [
+      "Escape"
+    ],
+    "closeWindow": [
+      "Ctrl+W"
+    ],
+    "copy": [
+      "Ctrl+C"
+    ],
+    "copySegAttribute": [
+      "Ctrl+Shift+C"
+    ],
+    "customMattingSwitchAiEraser": [
+      "Alt"
+    ],
+    "cut": [
+      "Ctrl+X"
+    ],
+    "cutLeft": [
+      "Q"
+    ],
+    "cutRight": [
+      "W"
+    ],
+    "cutoff": [
+      "Ctrl+B"
+    ],
+    "del": [
+      "Backspace",
+      "Del"
+    ],
+    "disableAlignment": [
+      "Ctrl_hold"
+    ],
+    "divideSpeedSegment": [
+      "Shift+B"
+    ],
+    "expandKeyframePanel": [
+      "Alt+K"
+    ],
+    "exportVideo": [
+      "Ctrl+E"
+    ],
+    "fastAdjustSpinBox": [],
+    "forwardSelect": [
+      "[",
+      "【"
+    ],
+    "hidePlayerRuler": [
+      "Ctrl+Alt+R"
+    ],
+    "hideReferenceLine": [
+      "Ctrl+;",
+      "Ctrl+；"
+    ],
+    "importMedia": [
+      "Ctrl+I"
+    ],
+    "largeNextFrame": [
+      "Shift+Right"
+    ],
+    "largePreFrame": [
+      "Shift+Left"
+    ],
+    "linkage": [
+      "`",
+      "·"
+    ],
+    "locateFirstFrame": [
+      "Home"
+    ],
+    "locateLastFrame": [
+      "End"
+    ],
+    "mainTrackAdsorb": [
+      "P"
+    ],
+    "mark": [
+      "M"
+    ],
+    "markBeat": [
+      "Ctrl+J"
+    ],
+    "markWithAnotherColor": [
+      "Alt+M"
+    ],
+    "newProject": [
+      "Ctrl+N"
+    ],
+    "nextCutPoint": [
+      "Down"
+    ],
+    "nextFrame": [
+      "Right"
+    ],
+    "nextTimeMark": [
+      "Shift+M"
+    ],
+    "paste": [
+      "Ctrl+V"
+    ],
+    "pasteSegAttribute": [
+      "Ctrl+Shift+V"
+    ],
+    "playerZoomFit": [
+      "Alt+Shift+Z"
+    ],
+    "playerZoomIn": [
+      "Alt+Shift++",
+      "Alt+Shift+="
+    ],
+    "playerZoomOut": [
+      "Alt+Shift+-"
+    ],
+    "prerenderSelectArea": [
+      "Shift+Return"
+    ],
+    "prevCutPoint": [
+      "Up"
+    ],
+    "prevFrame": [
+      "Left"
+    ],
+    "prevTimeMark": [
+      "Alt+Shift+M"
+    ],
+    "preview": [
+      "S"
+    ],
+    "quicklyAdjustZoomFit": [
+      "Shift+Z"
+    ],
+    "quit": [
+      "Ctrl+Q"
+    ],
+    "redo": [
+      "Ctrl+Shift+Z"
+    ],
+    "refreshCloudDraft": [
+      "Ctrl+R"
+    ],
+    "returnDraftPage": [
+      "Ctrl+Alt+Q"
+    ],
+    "roughCutHead": [
+      "I"
+    ],
+    "roughCutTail": [
+      "O"
+    ],
+    "scrollTrackH": [
+      "Alt+Wheel"
+    ],
+    "scrollTrackScale": [
+      "Ctrl+Wheel"
+    ],
+    "scrollTrackV": [
+      "Wheel"
+    ],
+    "segmentCombination": [
+      "Alt+G"
+    ],
+    "segmentMakeGroup": [
+      "Ctrl+G"
+    ],
+    "segmentRemoveCombination": [
+      "Alt+Shift+G"
+    ],
+    "segmentRemoveGroup": [
+      "Ctrl+Shift+G"
+    ],
+    "segmentTrimGap": [
+      "Ctrl+Right"
+    ],
+    "selectAll": [
+      "Ctrl+A"
+    ],
+    "selectRangeBySegment": [
+      "Shift+X"
+    ],
+    "selectRangeEnd": [
+      "O"
+    ],
+    "selectRangeStart": [
+      "I"
+    ],
+    "showFullscreen": [
+      "Ctrl+F"
+    ],
+    "smartExtend": [
+      "Shift+L"
+    ],
+    "speedPlayBackward": [
+      "J"
+    ],
+    "speedPlayForward": [
+      "L"
+    ],
+    "speedPlayPause": [
+      "K"
+    ],
+    "storeSingelFrame": [
+      "Ctrl+Alt+S"
+    ],
+    "subtitleNewLine": [
+      "Ctrl+Return"
+    ],
+    "subtitleSplit": [
+      "Return"
+    ],
+    "switchTab": [
+      "Tab"
+    ],
+    "switchToCut": [
+      "B"
+    ],
+    "switchToSelect": [
+      "A"
+    ],
+    "toggleFullscreen": [
+      "Ctrl+Shift+F"
+    ],
+    "togglePlay": [
+      "Space"
+    ],
+    "toggleSegmentVisibe": [
+      "V"
+    ],
+    "toggleVideoAudio": [
+      "Ctrl+Shift+S"
+    ],
+    "tracksHeightDown": [
+      "Ctrl+Alt+-"
+    ],
+    "tracksHeightUp": [
+      "Ctrl+Alt++",
+      "Ctrl+Alt+="
+    ],
+    "undo": [
+      "Ctrl+Z"
+    ],
+    "videoRecord": [
+      "Ctrl+Alt+P"
+    ],
+    "voiceDown": [
+      "Ctrl+,",
+      "Ctrl+，"
+    ],
+    "voiceUp": [
+      "Ctrl+.",
+      "Ctrl+。"
+    ],
+    "zoomIn": [
+      "Ctrl++",
+      "Ctrl+="
+    ],
+    "zoomOut": [
+      "Ctrl+-"
+    ],
+    "exportClips": [
+      "Ctrl+Shift+E"
+    ],
+    "recognize": [
+      "Ctrl+Alt+T"
+    ],
+    "scriptAiCut": [
+      "Ctrl+Alt+K"
+    ],
+    "smartRoughCut": [
+      "Ctrl+Alt+U"
+    ],
+    "cutClipBySceneEditDetection": [
+      "Ctrl+Shift+D"
+    ],
+    "freeze": [
+      "Ctrl+Alt+F"
+    ],
+    "crop": [
+      "Ctrl+Alt+X"
+    ],
+    "trimClip": [
+      "Ctrl+Alt+B"
+    ],
+    "replaceFragment": [
+      "Ctrl+Shift+R"
+    ],
+    "separationHumanAudio": [
+      "Ctrl+Alt+1"
+    ],
+    "separationBgAudio": [
+      "Ctrl+Alt+2"
+    ],
+    "separationBgNone": [
+      "Ctrl+Alt+0"
+    ],
+    "videoAndAudioAlignment": [
+      "Ctrl+Alt+A"
+    ],
+    "audioRecord": [
+      "Ctrl+Alt+W"
+    ],
+    "precompileCombination": [
+      "Ctrl+Alt+G"
+    ],
+    "segmentCombinationBack": [
+      "Ctrl+Alt+Up"
+    ],
+    "newMultiCameraSegment": [
+      "Ctrl+Shift+M"
+    ],
+    "breakUpTextTemplate": [
+      "Ctrl+Alt+E"
+    ],
+    "linkMedia": [
+      "Ctrl+Alt+L"
+    ],
+    "openFileLocation": [
+      "Ctrl+Alt+O"
+    ],
+    "clearBeat": [
+      "Ctrl+Shift+J"
+    ],
+    "aiSound": [
+      "Ctrl+Alt+J"
+    ],
+    "aiGenerateToVideo": [
+      "Ctrl+Alt+I"
+    ],
+    "switchLivePhoto": [
+      "Ctrl+Shift+L"
+    ],
+    "keyframePanelIn": [
+      "Alt+Shift+I"
+    ],
+    "keyframePanelOut": [
+      "Alt+Shift+O"
+    ],
+    "keyframePanelMove": [
+      "Alt+Shift+P"
+    ],
+    "keyframePanelLine": [
+      "Alt+Shift+N"
+    ],
+    "keyframeEditValue": [
+      "Alt+Shift+E"
+    ]
+  }
+}
