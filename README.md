@@ -12,10 +12,11 @@
 
 ## Demo
 
-[▶ Watch 94.6s Live Demo](assets/demo.mp4)
+[![Live Demo Animated Preview (Click for full 94.6s video with audio)](assets/demo-preview.webp)](assets/demo.mp4)
 
-**94.6s · 1920×1080 · 30fps · 12.62 MiB** — a sanitized 3D split-stage demo using synthetic media. Left-side MCP JSON-RPC calls trigger a dispatch beam that immediately drives the full, uncropped Jianying Pro window on the right, with the bottom timeline continuously visible. Steps 1–8 include ~2× optical zoom callouts; Step 9 shows the full export dialog, completion state, and verification receipts.
+[▶ Watch Full 94.6s 1080p Live Demo (All 9 Steps with Audio)](assets/demo.mp4)
 
+The auto-playing preview above excerpts key real-time (`1×`) interactions; click the preview or link above for the full **94.6s · 1920×1080 · 30fps · ~13.2 MB** video with audio (a sanitized 3D split-stage demo using synthetic media). Left-side MCP JSON-RPC calls trigger a dispatch beam that immediately drives the full, uncropped Jianying Pro window on the right, with the bottom timeline continuously visible. Steps 1–8 include ~1.8× zoom callouts; Step 9 shows the full export dialog, completion state, and verification receipts.
 The full live **9-step execution run completed in 288.4s**. Its execution report records **0 credits spent**; no independent before/after account-balance comparison was recorded. The edited demo duration and live execution time are separate measurements. Screen recording is demonstration only, not vision input.
 
 ## Key Features
