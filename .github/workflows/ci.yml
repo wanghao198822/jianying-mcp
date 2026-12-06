@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: { contents: read }
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  test-and-hygiene:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run offline tests with warnings as errors
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -W error -m unittest discover -s tests -v
+      - name: Verify clean checkout
+        run: test -z "$(git status --short)"
+
+  package-and-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install build frontend
+        run: python3 -m pip install build
+      - name: Copy tracked sources outside the checkout
+        run: |
+          mkdir -p "${{ runner.temp }}/source-check"
+          git archive HEAD | tar -x -C "${{ runner.temp }}/source-check"
+      - name: Build wheel and sdist outside the checkout
+        working-directory: ${{ runner.temp }}/source-check
+        run: python3 -m build --outdir "${{ runner.temp }}/dist-check" .
+      - name: Inspect distribution archives
+        env:
+          DIST_CHECK: ${{ runner.temp }}/dist-check
+        run: |
+          python3 -B -W error - <<'PY'
+          import os
+          import pathlib
+          import tarfile
+          import zipfile
+
+          dist = pathlib.Path(os.environ["DIST_CHECK"])
+          wheels = list(dist.glob("*.whl"))
+          sdists = list(dist.glob("*.tar.gz"))
+          assert len(wheels) == len(sdists) == 1, (wheels, sdists)
+
+          def check_members(names):
+              for name in names:
+                  path = pathlib.PurePosixPath(name)
+                  assert "__pycache__" not in path.parts, name
+                  assert path.suffix not in {".pyc", ".pyo"}, name
+
+          with zipfile.ZipFile(wheels[0]) as wheel:
+              check_members(wheel.namelist())
+          with tarfile.open(sdists[0], "r:gz") as sdist:
+              names = sdist.getnames()
+              check_members(names)
+              relative_names = {name.partition("/")[2] for name in names}
+              required = {"CHANGELOG.md", "LICENSE", "NOTICE", "native/LICENSE-APACHE-2.0"}
+              assert required <= relative_names, required - relative_names
+          PY
+      - name: Install wheel in isolated environment
+        run: |
+          python3 -m venv "${{ runner.temp }}/venv-check"
+          "${{ runner.temp }}/venv-check/bin/python" -m pip install --no-deps "${{ runner.temp }}/dist-check/"*.whl
+      - name: Check installed CLI outside the source tree
+        working-directory: ${{ runner.temp }}/venv-check
+        run: |
+          unset PYTHONPATH
+          "${{ runner.temp }}/venv-check/bin/jianying-mcp" --version
+          "${{ runner.temp }}/venv-check/bin/jianying-mcp" --health > health.json
+          "${{ runner.temp }}/venv-check/bin/python" -B -W error - <<'PY'
+          import json
+          import pathlib
+
+          health = json.loads(pathlib.Path("health.json").read_text(encoding="utf-8"))
+          assert health["ok"] is True, health
+          assert health["safety"]["zero_image_capture"] is True, health
+          PY
+      - name: Verify build left checkout clean
+        run: test -z "$(git status --short)"
+
+  macos-arm64-smoke:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run macOS offline smoke tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -W error -m unittest discover -s tests -q
+      - name: Verify clean checkout
+        run: test -z "$(git status --short)"

@@ -356,6 +356,148 @@ class HygieneAndPackagingTests(unittest.TestCase):
             self.assertIn(str(pkg_site), out["data_dir"])
 
 
+class OpenSourceInfrastructureTests(unittest.TestCase):
+    INFRASTRUCTURE_FILES = (
+        ".github/workflows/ci.yml",
+        ".github/ISSUE_TEMPLATE/config.yml",
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
+        ".github/ISSUE_TEMPLATE/feature_request.yml",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "CHANGELOG.md",
+    )
+    TEST_COMMAND = "PYTHONDONTWRITEBYTECODE=1 python3 -B -W error -m unittest discover -s tests"
+
+    def read_repo_text(self, relative_path: str) -> str:
+        path = REPO_ROOT / relative_path
+        self.assertTrue(path.is_file(), relative_path)
+        return path.read_bytes().decode("utf-8")
+
+    def workflow_job(self, name: str) -> str:
+        workflow = self.read_repo_text(".github/workflows/ci.yml")
+        match = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S)
+        self.assertIsNotNone(match, name)
+        return match.group(1)
+
+    def test_infrastructure_files_are_utf8_and_yaml_has_no_tabs(self) -> None:
+        for relative_path in self.INFRASTRUCTURE_FILES:
+            with self.subTest(path=relative_path):
+                text = self.read_repo_text(relative_path)
+                self.assertTrue(text.strip())
+                self.assertFalse(text.startswith("\ufeff"))
+                if relative_path.endswith(".yml"):
+                    self.assertNotIn("\t", text)
+
+    def test_ci_triggers_permissions_matrix_and_clean_checks(self) -> None:
+        workflow = self.read_repo_text(".github/workflows/ci.yml")
+        self.assertRegex(workflow, r"(?m)^on:\n  push:\n    branches: \[main\]\n  pull_request:\n    branches: \[main\]")
+        self.assertRegex(workflow, r"(?m)^permissions: \{ contents: read \}$")
+        self.assertIn("concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: true", workflow)
+        self.assertNotIn("${{ github.event", workflow)
+        linux = self.workflow_job("test-and-hygiene")
+        self.assertIn("runs-on: ubuntu-latest", linux)
+        self.assertIn('python-version: ["3.10", "3.11", "3.12", "3.13"]', linux)
+        self.assertIn("python-version: ${{ matrix.python-version }}", linux)
+        self.assertIn(self.TEST_COMMAND + " -v", linux)
+        macos = self.workflow_job("macos-arm64-smoke")
+        self.assertIn("runs-on: macos-15", macos)
+        self.assertIn('python-version: "3.12"', macos)
+        self.assertIn(self.TEST_COMMAND + " -q", macos)
+        for job in (linux, macos, self.workflow_job("package-and-install")):
+            with self.subTest(job=job.splitlines()[0]):
+                self.assertIn('test -z "$(git status --short)"', job)
+                self.assertIn("persist-credentials: false", job)
+
+    def test_ci_archive_checks_and_installed_cli_are_isolated(self) -> None:
+        package = self.workflow_job("package-and-install")
+        for field in (
+            "runs-on: ubuntu-latest", 'python-version: "3.12"',
+            "python3 -m pip install build",
+            "working-directory: ${{ runner.temp }}/source-check",
+            'python3 -m build --outdir "${{ runner.temp }}/dist-check" .',
+            "import zipfile", "import tarfile", 'dist.glob("*.whl")', 'dist.glob("*.tar.gz")',
+            'assert len(wheels) == len(sdists) == 1',
+            'assert "__pycache__" not in path.parts',
+            'assert path.suffix not in {".pyc", ".pyo"}',
+            'required = {"CHANGELOG.md", "LICENSE", "NOTICE", "native/LICENSE-APACHE-2.0"}',
+            'assert required <= relative_names',
+            'python3 -m venv "${{ runner.temp }}/venv-check"',
+            '-m pip install --no-deps "${{ runner.temp }}/dist-check/"*.whl',
+            "working-directory: ${{ runner.temp }}/venv-check", "unset PYTHONPATH",
+            '/bin/jianying-mcp" --version', '/bin/jianying-mcp" --health',
+            'assert health["ok"] is True', 'assert health["safety"]["zero_image_capture"] is True',
+        ):
+            with self.subTest(field=field):
+                self.assertIn(field, package)
+        scripts = re.findall(r"<<'PY'\n(.*?)^          PY$", package, re.M | re.S)
+        self.assertEqual(len(scripts), 2)
+        for script in scripts:
+            source = "\n".join(line[10:] for line in script.splitlines())
+            compile(source, "ci-inline-python", "exec")
+
+    def test_bilingual_issue_forms_fields_and_choices(self) -> None:
+        config = self.read_repo_text(".github/ISSUE_TEMPLATE/config.yml")
+        self.assertEqual(config.strip(), "blank_issues_enabled: false")
+        bug = self.read_repo_text(".github/ISSUE_TEMPLATE/bug_report.yml")
+        feature = self.read_repo_text(".github/ISSUE_TEMPLATE/feature_request.yml")
+        for form, expected_ids in (
+            (bug, {"summary", "hardware", "macos_version", "jianying_version", "python_version",
+                   "mcp_client", "timeline_layout", "health_output", "reproduction", "execution_receipt", "preflight"}),
+            (feature, {"category", "use_case", "expected_behavior", "entitlement_gates"}),
+        ):
+            ids = re.findall(r"(?m)^    id: ([a-z_]+)$", form)
+            self.assertEqual(set(ids), expected_ids)
+            self.assertEqual(len(ids), len(set(ids)))
+            for key in ("name:", "description:", "title:", "body:", "attributes:", "label:", "required: true"):
+                self.assertIn(key, form)
+            self.assertRegex(form, r"[\u4e00-\u9fff]")
+        for choice in ("Claude Desktop", "Cursor", "Codex", "Antigravity", "Other",
+                       "Single-pane (timeline_roots == 1)", "Dual-pane (timeline_roots == 2)", "Unknown"):
+            self.assertIn("        - " + choice + "\n", bug)
+        for field in ("Apple Silicon Mac (M1/M2/M3/M4)", "jianying-mcp --health",
+                      "~/...", "remove personal paths", "macOS Accessibility permission",
+                      "no private information", "DISCLAIMER.md"):
+            self.assertIn(field, bug)
+        self.assertEqual(bug.count("          required: true"), 3)
+        for choice in ("New MCP Tool", "Zero-Credit Semantic Card", "Install & Setup UX",
+                       "CapCut macOS Compatibility", "Documentation"):
+            self.assertIn("        - " + choice + "\n", feature)
+        for field in ("zero-vision", "VIP/credit", "allow_paid=False"):
+            self.assertIn(field, feature)
+
+    def test_pr_checklist_covers_tests_licensing_privacy_and_zero_vision(self) -> None:
+        template = self.read_repo_text(".github/PULL_REQUEST_TEMPLATE.md")
+        for field in ("Summary / 改动摘要", "Test results / 测试执行结果", self.TEST_COMMAND + " -v",
+                      "src/jianying_mcp/*.py", "MPL-2.0 Exhibit A", "No compiled binaries",
+                      "No private information, personal paths, drafts, or source media",
+                      "No desktop pixel grabs or visual recognition calls", "no warnings"):
+            self.assertIn(field, template)
+        self.assertGreaterEqual(template.count("- [ ] "), 4)
+
+    def test_changelog_release_facts_and_distribution_references(self) -> None:
+        changelog = self.read_repo_text("CHANGELOG.md")
+        for field in ("Keep a Changelog", "## [Unreleased]", "## [0.3.0b1] - 2026-12-04",
+                      "GitHub Actions CI", "Issue Forms", "PR checklist", "READMEs", "MANIFEST.in",
+                      "standard-library", "38 MCP tools", "4 resources", "123", "Custom1",
+                      "20 compiled", "40 zero-credit", "FCPXML 1.11", "UTF-8 SRT",
+                      "Dual execution reports", "IdleYieldGuard", "MPL-2.0 AND Apache-2.0", "demo-preview.webp"):
+            with self.subTest(field=field):
+                self.assertIn(field, changelog)
+        test_count = unittest.defaultTestLoader.discover(str(REPO_ROOT / "tests")).countTestCases()
+        for name, label, count_pattern in (
+            ("README.md", "Changelog", r"(\d+)\s+offline unit tests"),
+            ("README.zh-CN.md", "更新日志", r"(\d+)\s+项离线单元测试"),
+        ):
+            with self.subTest(readme=name):
+                text = self.read_repo_text(name)
+                self.assertIn(f"[{label}](CHANGELOG.md)", text.splitlines()[6])
+                counts = re.findall(count_pattern, text)
+                self.assertEqual(len(counts), 1)
+                self.assertEqual(int(counts[0]), test_count)
+        manifest = self.read_repo_text("MANIFEST.in").splitlines()[0].split()
+        self.assertEqual(manifest[0], "include")
+        self.assertIn("CHANGELOG.md", manifest[1:])
+
+
 class LayoutAdaptationTests(unittest.TestCase):
     def test_single_pane_and_dual_pane_adaptation(self) -> None:
         bridge = JianyingBridge(cfg=get_config())

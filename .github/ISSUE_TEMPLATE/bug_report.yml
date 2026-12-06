@@ -1,0 +1,97 @@
+name: "Bug report / 问题反馈"
+description: "Report a reproducible problem with sanitized details / 提交可复现且已脱敏的问题。"
+title: "[Bug] "
+body:
+  - type: input
+    id: summary
+    attributes:
+      label: "Problem summary / 问题摘要"
+      description: "Briefly describe what went wrong / 简述发生的问题。"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: "Hardware platform / 硬件平台"
+      placeholder: "Apple Silicon Mac (M1/M2/M3/M4)"
+    validations:
+      required: true
+  - type: input
+    id: macos_version
+    attributes:
+      label: "macOS version / macOS 版本"
+      placeholder: "macOS version / 版本号"
+    validations:
+      required: true
+  - type: input
+    id: jianying_version
+    attributes:
+      label: "Jianying Pro version / 剪映专业版版本"
+      placeholder: "Jianying Pro version / 版本号"
+    validations:
+      required: true
+  - type: input
+    id: python_version
+    attributes:
+      label: "Python version / Python 版本"
+      placeholder: "Python version / 版本号"
+    validations:
+      required: true
+  - type: dropdown
+    id: mcp_client
+    attributes:
+      label: "MCP client / MCP 客户端"
+      options:
+        - Claude Desktop
+        - Cursor
+        - Codex
+        - Antigravity
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: timeline_layout
+    attributes:
+      label: "Timeline layout / 时间线布局"
+      options:
+        - Single-pane (timeline_roots == 1)
+        - Dual-pane (timeline_roots == 2)
+        - Unknown
+    validations:
+      required: true
+  - type: textarea
+    id: health_output
+    attributes:
+      label: "Health output / 体检输出"
+      description: "Paste jianying-mcp --health output after removing personal paths and identifiers. Replace paths with ~/... or /Users/... / 粘贴 jianying-mcp --health 输出；请先删除个人路径与身份信息，路径统一替换为 ~/... 或 /Users/...。"
+      placeholder: "~/..."
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: "Steps to reproduce / 复现步骤"
+      description: "List the steps, expected result, and actual result using synthetic media / 请列出步骤、预期结果与实际结果，使用合成素材复现。"
+    validations:
+      required: true
+  - type: textarea
+    id: execution_receipt
+    attributes:
+      label: "Sanitized execution receipt / 脱敏执行回执片段"
+      description: "Share only the relevant excerpt; remove personal paths, draft names, media names, and account details / 仅提供相关片段，删除个人路径、草稿名、素材名与账户信息。"
+      placeholder: "~/..."
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: "Preflight checklist / 前置检查清单"
+      options:
+        - label: "I checked macOS Accessibility permission for the terminal, IDE, or MCP client / 已检查终端、IDE 或 MCP 客户端的 macOS 辅助功能权限。"
+          required: true
+        - label: "This issue contains no private information, personal paths, drafts, or source media / 本反馈不含隐私信息、个人路径、草稿或原始素材。"
+          required: true
+        - label: "I have read DISCLAIMER.md / 已阅读 DISCLAIMER.md。"
+          required: true
