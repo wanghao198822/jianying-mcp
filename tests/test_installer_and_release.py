@@ -1407,6 +1407,27 @@ else:
     def test_shell_real_source_build_or_actionable_missing_backend(self):
         import importlib.util
         import shutil
+
+        def clean_venv(path):
+            try:
+                if path.is_symlink():
+                    path.unlink()
+                else:
+                    shutil.rmtree(path)
+            except FileNotFoundError:
+                pass
+
+        ensurepip_error = re.compile(
+            r"ensurepip is (?:not available|unavailable)|no module named ['\"]?ensurepip\b|Error: Command '\['[^']*',\s*'-m',\s*'ensurepip'(?:,\s*'[^']*')*\]'\s+returned non-zero exit status\s+\d+\.",
+            re.IGNORECASE)
+        self.assertIsNotNone(ensurepip_error.search(
+            "Error: Command '['/tmp/tmp64dfr625/venv/bin/python3', '-m', 'ensurepip', '--upgrade', '--default-pip']' returned non-zero exit status 1."))
+        for output in (
+                "PermissionError: [Errno 13] Permission denied: \"/tmp/'-m', 'ensurepip'/venv\"",
+                "Error: Command '['/tmp/-m, ensurepip/python3', '-m', 'other_module']' returned non-zero exit status 1.",
+                "Error: Command '['/tmp/'-m', 'ensurepip'/python3', '-m', 'other_module']' returned non-zero exit status 1."):
+            with self.subTest(output=output):
+                self.assertIsNone(ensurepip_error.search(output))
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp).resolve()
             source = root / 'project'
@@ -1424,18 +1445,33 @@ else:
                 if spec is not None and spec.origin:
                     backend = str(pathlib.Path(spec.origin).resolve().parent.parent)
             venv = root / 'venv'
+            with patch.object(shutil, 'rmtree', side_effect=PermissionError('cleanup denied')) as cleanup:
+                with self.assertRaisesRegex(PermissionError, 'cleanup denied'):
+                    clean_venv(venv)
+                cleanup.assert_called_once_with(venv)
+            with patch.object(shutil, 'rmtree', side_effect=FileNotFoundError) as cleanup:
+                clean_venv(venv)
+                cleanup.assert_called_once_with(venv)
+            with patch.object(pathlib.Path, 'is_symlink', return_value=True), \
+                    patch.object(pathlib.Path, 'unlink') as unlink, \
+                    patch.object(shutil, 'rmtree') as cleanup:
+                clean_venv(venv)
+                unlink.assert_called_once_with()
+                cleanup.assert_not_called()
+                unlink.side_effect = PermissionError('unlink denied')
+                with self.assertRaisesRegex(PermissionError, 'unlink denied'):
+                    clean_venv(venv)
             env = dict(os.environ, HOME=str(root / 'home'), PYTHONPATH=backend,
                        PYTHONDONTWRITEBYTECODE='1', UV_CACHE_DIR=str(root / 'cache'),
                        UV_PYTHON_DOWNLOADS='never', UV_OFFLINE='1', PIP_NO_INDEX='1',
                        PIP_DISABLE_PIP_VERSION_CHECK='1')
             create = subprocess.run([sys.executable, '-B', '-m', 'venv', str(venv)], text=True, capture_output=True, timeout=60)
-            missing_ensurepip = create.returncode != 0 and re.search(
-                r"ensurepip is (?:not available|unavailable)|no module named ['\"]?ensurepip\b",
-                create.stdout + create.stderr, re.IGNORECASE) is not None
+            missing_ensurepip = create.returncode != 0 and ensurepip_error.search(
+                create.stdout + create.stderr) is not None
             if missing_ensurepip:
+                clean_venv(venv)
                 uv = shutil.which('uv')
-                # A failed ensurepip bootstrap can leave an otherwise valid venv.
-                command = ([uv, 'venv', '--python', sys.executable, '--allow-existing', str(venv)] if uv else
+                command = ([uv, 'venv', '--python', sys.executable, str(venv)] if uv else
                            [sys.executable, '-B', '-m', 'venv', '--without-pip', str(venv)])
                 create = subprocess.run(command, env=env, text=True, capture_output=True, timeout=60)
             self.assertEqual(create.returncode, 0, create.stdout + create.stderr)
