@@ -1,0 +1,37 @@
+name: "Feature request / 功能建议"
+description: "Propose a zero-vision improvement / 提出符合零视觉边界的改进建议。"
+title: "[Feature] "
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: "Request category / 需求类别"
+      options:
+        - New MCP Tool
+        - Zero-Credit Semantic Card
+        - Install & Setup UX
+        - CapCut macOS Compatibility
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: use_case
+    attributes:
+      label: "Use case / 使用场景"
+      description: "Describe the task, current limitation, and who benefits; omit private details / 说明任务、当前限制与受益对象，请勿包含隐私信息。"
+    validations:
+      required: true
+  - type: textarea
+    id: expected_behavior
+    attributes:
+      label: "Expected zero-vision behavior / 零视觉预期行为"
+      description: "Explain the intended structured-code, AX, keymap, or FCPXML behavior without desktop pixel grabs or visual recognition / 说明预期的结构化代码、AX、键位或 FCPXML 行为，不依赖桌面图像抓取或视觉识别。"
+    validations:
+      required: true
+  - type: textarea
+    id: entitlement_gates
+    attributes:
+      label: "Free content and VIP/credit gates / 免费与 VIP/积分门禁考虑"
+      description: "Explain free-content availability and how VIP or credit prompts should be blocked with allow_paid=False; do not propose bypasses / 说明免费内容可用性，以及如何在 allow_paid=False 下拦截 VIP 或积分提示；请勿提出绕过门禁的方案。"
+    validations:
+      required: true

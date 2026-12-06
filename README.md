@@ -4,7 +4,7 @@
 
 **Unofficial** zero-vision MCP server driving Jianying Pro 11.8+ on Apple Silicon macOS via pure structured code automation — no Computer Use, no screen-image recognition.
 
-**English** · [简体中文](README.zh-CN.md) · [Example Report](docs/example_report.zh-CN.md) · [Disclaimer](DISCLAIMER.md) · [Contributing](CONTRIBUTING.md) · `v0.3.0b1 (Experimental Beta)` · `MPL-2.0 / Apache-2.0`
+**English** · [简体中文](README.zh-CN.md) · [Example Report](docs/example_report.zh-CN.md) · [Disclaimer](DISCLAIMER.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · `v0.3.0b1 (Experimental Beta)` · `MPL-2.0 / Apache-2.0`
 
 > **Experimental Beta for Apple Silicon macOS.** Independent third-party project; not affiliated with ByteDance / Jianying Pro / CapCut.
 > Zero draft decryption, zero VIP/paywall bypass (`allow_paid=False`), zero screen capture.
@@ -197,7 +197,7 @@ The 20 `op` values are `import_media`, `import_srt`, `import_fcpxml`, `build_fcp
 
 ## Testing
 
-Run the **151 offline unit tests** from the repository root, with warnings treated as errors:
+Run the **157 offline unit tests** from the repository root, with warnings treated as errors:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -B -W error -m unittest discover -s tests -q

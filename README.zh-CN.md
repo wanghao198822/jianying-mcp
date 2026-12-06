@@ -4,7 +4,7 @@
 
 面向 Apple Silicon macOS，以纯结构化代码自动驱动剪映专业版 11.8+ 的**非官方**零视觉 MCP 服务端——不用 Computer Use，不做截图识别。
 
-[English](README.md) · **简体中文** · [报告示例](docs/example_report.zh-CN.md) · [免责声明](DISCLAIMER.md) · [贡献指南](CONTRIBUTING.md) · `v0.3.0b1 (Experimental Beta)` · `MPL-2.0 / Apache-2.0`
+[English](README.md) · **简体中文** · [报告示例](docs/example_report.zh-CN.md) · [免责声明](DISCLAIMER.md) · [贡献指南](CONTRIBUTING.md) · [更新日志](CHANGELOG.md) · `v0.3.0b1 (Experimental Beta)` · `MPL-2.0 / Apache-2.0`
 
 > **Apple Silicon macOS 实验测试版。** 独立第三方项目，与字节跳动 / 剪映专业版 / CapCut 无关联。
 > 不解密草稿，不绕过会员或付费墙（`allow_paid=False`），不抓取屏幕。
@@ -208,7 +208,7 @@ jianying-mcp
 
 ## 离线测试
 
-在仓库根目录运行 **151 项离线单元测试**，将警告视为错误：
+在仓库根目录运行 **157 项离线单元测试**，将警告视为错误：
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -B -W error -m unittest discover -s tests -q
