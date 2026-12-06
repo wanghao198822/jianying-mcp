@@ -1,0 +1,238 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Optional tag/ref to build (manual builds do not publish)
+        required: false
+        type: string
+
+permissions: { contents: read }
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  build-python-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'push' && github.sha || inputs.tag_name || github.ref }}
+      - name: Verify checked-out commit matches pushed SHA
+        if: github.event_name == 'push'
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run offline tests with warnings as errors
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -W error -m unittest discover -s tests -v
+      - name: Install build frontend
+        run: python3 -m pip install build
+      - name: Build tracked Python sources outside the checkout
+        run: |
+          mkdir -p "${{ runner.temp }}/python-source"
+          git archive HEAD | tar -x -C "${{ runner.temp }}/python-source"
+          cd "${{ runner.temp }}/python-source"
+          python3 -B -m build --outdir "${{ runner.temp }}/python-dist" .
+      - name: Validate wheel and source distribution
+        env:
+          DIST_DIR: ${{ runner.temp }}/python-dist
+        run: |
+          python3 -B -W error - <<'PY'
+          import os
+          import pathlib
+          import tarfile
+          import zipfile
+
+          root = pathlib.Path(os.environ["DIST_DIR"])
+          wheels = list(root.glob("*.whl"))
+          sdists = list(root.glob("*.tar.gz"))
+          assert len(wheels) == len(sdists) == 1, (wheels, sdists)
+
+          def check(names):
+              for name in names:
+                  path = pathlib.PurePosixPath(name)
+                  assert "__pycache__" not in path.parts, name
+                  assert path.suffix not in {".pyc", ".pyo"}, name
+
+          with zipfile.ZipFile(wheels[0]) as archive:
+              check(archive.namelist())
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              names = archive.getnames()
+              check(names)
+              relative = {name.partition("/")[2] for name in names}
+              required = {"scripts/install.sh", "CHANGELOG.md", "LICENSE", "NOTICE", "native/LICENSE-APACHE-2.0"}
+              assert required <= relative, required - relative
+          PY
+      - name: Verify checkout stayed clean
+        run: test -z "$(git status --short)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-dist
+          path: ${{ runner.temp }}/python-dist/*
+          if-no-files-found: error
+
+  build-native-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'push' && github.sha || inputs.tag_name || github.ref }}
+      - name: Verify checked-out commit matches pushed SHA
+        if: github.event_name == 'push'
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify preinstalled Rust toolchain
+        run: cargo --version && rustc --version
+      - name: Build guarded ARM64 binaries
+        run: python3 native/build_native.py --out-dir "${{ runner.temp }}/native-out"
+      - name: Verify ARM64 architecture and command startup
+        run: |
+          test "$(lipo -archs "${{ runner.temp }}/native-out/agent-desktop")" = arm64
+          test "$(lipo -archs "${{ runner.temp }}/native-out/agent-desktop-macos-helper")" = arm64
+          "${{ runner.temp }}/native-out/agent-desktop" --version
+      - name: Assemble verified native archive
+        env:
+          NATIVE_OUT: ${{ runner.temp }}/native-out
+          NATIVE_STAGE: ${{ runner.temp }}/native-stage
+          NATIVE_DIST: ${{ runner.temp }}/native-dist
+          RELEASE_REF: ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name || github.ref_name }}
+        run: |
+          python3 -B -W error - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import shutil
+          import tarfile
+
+          source = pathlib.Path(os.environ["NATIVE_OUT"])
+          stage = pathlib.Path(os.environ["NATIVE_STAGE"])
+          dist = pathlib.Path(os.environ["NATIVE_DIST"])
+          stage.mkdir()
+          dist.mkdir()
+          files = {}
+          for name in ("agent-desktop", "agent-desktop-macos-helper"):
+              target = stage / name
+              shutil.copyfile(source / name, target)
+              target.chmod(0o755)
+              files[name] = {"sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
+          for source_path, name in (("native/LICENSE-APACHE-2.0", "LICENSE-APACHE-2.0"), ("NOTICE", "NOTICE")):
+              target = stage / name
+              shutil.copyfile(source_path, target)
+              target.chmod(0o644)
+          manifest = {
+              "version": os.environ["RELEASE_REF"],
+              "ref": os.environ["GITHUB_REF"],
+              "architecture": "macos-arm64",
+              "upstream_commit": "b0b7277bea09b770ef9d1fb45aad667bc432cd57",
+              "files": files,
+          }
+          (stage / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          package = dist / "jianying-mcp-native-macos-arm64.tar.gz"
+          with tarfile.open(package, "w:gz") as archive:
+              for item in sorted(stage.iterdir()):
+                  assert item.is_file() and not item.is_symlink(), item
+                  archive.add(item, arcname=item.name, recursive=False)
+          with tarfile.open(package, "r:gz") as archive:
+              members = archive.getmembers()
+              assert len(members) == 5
+              for member in members:
+                  path = pathlib.PurePosixPath(member.name)
+                  assert not path.is_absolute() and ".." not in path.parts, member.name
+                  assert member.isfile() and not member.issym() and not member.islnk(), member.name
+          PY
+      - name: Verify checkout stayed clean
+        run: test -z "$(git status --short)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-macos-arm64
+          path: ${{ runner.temp }}/native-dist/jianying-mcp-native-macos-arm64.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-python-dist, build-native-macos-arm64]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/release-dist
+          merge-multiple: true
+      - name: Generate SHA-256 checksums and release notes
+        env:
+          RELEASE_DIST: ${{ runner.temp }}/release-dist
+          RELEASE_NOTES: ${{ runner.temp }}/release-notes.md
+          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 -B -W error - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+
+          root = pathlib.Path(os.environ["RELEASE_DIST"])
+          assets = sorted(root.iterdir())
+          assert len(assets) == 3 and all(item.is_file() for item in assets), assets
+          assert any(item.suffix == ".whl" for item in assets)
+          assert sum(item.name.endswith(".tar.gz") for item in assets) == 2
+          assert (root / "jianying-mcp-native-macos-arm64.tar.gz").is_file()
+          lines = [f"{hashlib.sha256(item.read_bytes()).hexdigest()}  {item.name}\n" for item in assets]
+          (root / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+          repo = os.environ["RELEASE_REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          notes = (
+              f"# jianying-mcp {tag}\n\n"
+              "## Zero-compile install / 免编译安装\n\n"
+              "```bash\n"
+              f"curl -fsSL https://raw.githubusercontent.com/{repo}/{tag}/scripts/install.sh | bash -s -- --repo {repo} --version {tag}\n"
+              "```\n\n"
+              "The native installer requires SHA256SUMS.txt and verifies the archive before extraction.\n"
+              "原生安装器先下载 SHA256SUMS.txt，校验归档 SHA-256 后才解压。\n\n"
+              "To verify downloaded assets manually / 手动校验下载文件:\n\n"
+              "```bash\nshasum -a 256 -c SHA256SUMS.txt\n```\n\n"
+              "Grant Accessibility permission, then preview your client configuration with "
+              "`jianying-mcp --setup-client <claude|cursor|antigravity|codex>`. "
+              "Add `--apply` to back up and save.\n"
+          )
+          pathlib.Path(os.environ["RELEASE_NOTES"]).write_text(notes, encoding="utf-8")
+          PY
+      - name: Publish tagged release and all distribution files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_DIST: ${{ runner.temp }}/release-dist
+          RELEASE_NOTES: ${{ runner.temp }}/release-notes.md
+        shell: bash
+        run: |
+          # Accept supported PEP 440-style tags and dotted SemVer-style suffixes.
+          # Validate before invoking the publishing CLI; unknown labels must fail closed.
+          tag_pattern='^v[0-9]+\.[0-9]+\.[0-9]+(([.-]?(alpha|a|beta|b|rc)(\.?[0-9]+))?([.-]?post(\.?[0-9]+))?([.-]?dev(\.?[0-9]+))?)$'
+          if [[ ! "$RELEASE_TAG" =~ $tag_pattern ]]; then
+            printf 'Unsupported release tag: %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          args=(release create "$RELEASE_TAG" --verify-tag --title "jianying-mcp $RELEASE_TAG" --notes-file "$RELEASE_NOTES")
+          if [[ "$RELEASE_TAG" =~ alpha|a|beta|b|rc|dev ]]; then args+=(--prerelease); fi
+          gh "${args[@]}" "$RELEASE_DIST/"*

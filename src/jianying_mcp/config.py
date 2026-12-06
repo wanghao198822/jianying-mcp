@@ -14,6 +14,7 @@ import pathlib
 import plistlib
 import shutil
 import subprocess
+import sys
 from typing import Any
 
 
@@ -86,16 +87,26 @@ def find_media_binary(name: str, env_key: str) -> str | None:
     return shutil.which(name)
 
 
+def resolve_user_bin_dir() -> pathlib.Path:
+    """Return the per-user native backend directory without creating it."""
+    override = os.environ.get("JIANYING_MCP_BIN_DIR")
+    if override:
+        return pathlib.Path(override).expanduser().resolve()
+    base = (pathlib.Path.home() / "Library" / "Application Support" if sys.platform == "darwin"
+            else pathlib.Path.home() / ".local" / "share")
+    return (base / "jianying-mcp" / "bin" / "macos-arm64").resolve()
+
+
 def find_agent_desktop(root: pathlib.Path) -> tuple[str | None, str | None]:
     """Locate bundled or overridden guarded agent-desktop binary and its macOS helper."""
     override = os.environ.get("JIANYING_MCP_AGENT_DESKTOP")
-    if override:
-        ad_path = pathlib.Path(override).expanduser().resolve()
-    else:
-        ad_path = root / "bin" / "macos-arm64" / "agent-desktop"
-    if ad_path.is_file():
-        helper_path = ad_path.parent / "agent-desktop-macos-helper"
-        return str(ad_path), (str(helper_path) if helper_path.is_file() else None)
+    candidates = [pathlib.Path(override).expanduser().resolve()] if override else []
+    candidates.extend([root / "bin" / "macos-arm64" / "agent-desktop",
+                       resolve_user_bin_dir() / "agent-desktop"])
+    for ad_path in candidates:
+        if ad_path.is_file():
+            helper_path = ad_path.parent / "agent-desktop-macos-helper"
+            return str(ad_path), (str(helper_path) if helper_path.is_file() else None)
     found = shutil.which("agent-desktop")
     if found:
         p = pathlib.Path(found).resolve()
@@ -262,13 +273,14 @@ def health_check(cfg: RuntimeConfig | None = None) -> dict[str, Any]:
         warnings.append(f"Jianying Pro not found at {c.app_path}")
     if not ad_ok:
         warnings.append(
-            "Guarded agent-desktop binary not built/found; build locally via "
+            "Guarded agent-desktop binary not built/found; install via "
+            "'jianying-mcp --install-native' or build locally via "
             "'python3 native/build_native.py' or set JIANYING_MCP_AGENT_DESKTOP / PATH"
         )
     if not helper_ok:
         warnings.append(
             "agent-desktop-macos-helper binary not found alongside agent-desktop; "
-            "build locally via 'python3 native/build_native.py'"
+            "install via 'jianying-mcp --install-native' or build locally via 'python3 native/build_native.py'"
         )
     if not ffmpeg_ok or not ffprobe_ok:
         warnings.append("ffmpeg or ffprobe not found; FCPXML auto-probing requires ffprobe")
@@ -300,6 +312,7 @@ def health_check(cfg: RuntimeConfig | None = None) -> dict[str, Any]:
         },
         "paths": {
             "package_root": str(c.package_root),
+            "user_bin_dir": str(resolve_user_bin_dir()),
             "user_data_exists": c.user_data_dir.is_dir(),
             "drafts_dir_exists": c.drafts_dir.is_dir(),
             "draft_count": draft_count,

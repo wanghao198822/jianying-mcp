@@ -32,71 +32,75 @@ The full live **9-step execution run completed in 288.4s**. Its execution report
 ### Prerequisites
 
 - **Apple Silicon macOS (`arm64`)** and **Jianying Pro `11.8+`** at `/Applications/VideoFusion-macOS.app` (bundle ID `com.lemon.lvpro`).
-- **Python `3.10+`**, standard library only: **zero external `pip` dependencies**. Editable installation additionally needs the build backend declared in `pyproject.toml` (`setuptools>=77.0`).
+- **Python `3.10+`**, standard library only: **zero external runtime `pip` dependencies**.
 - **`ffmpeg` and `ffprobe`**, available through Homebrew or the environment overrides below.
-- **macOS Accessibility permission** for the terminal / IDE / MCP client running Python. During the first `NSOpenPanel` import, macOS may also request one-time folder access.
-- **Guarded `agent-desktop` native backend** for live GUI tools. The repo is **100% binary-free**: build with Rust/Cargo and `git` using the command below, or set `JIANYING_MCP_AGENT_DESKTOP` / `PATH` to an existing guarded binary with `agent-desktop-macos-helper` alongside it. The build uses `--remap-path-prefix` and writes to gitignored `bin/macos-arm64/`.
+- **macOS Accessibility permission** for the terminal / IDE / MCP host. First-time imports may also require folder access.
+
+### Zero-Compile Install (Recommended)
+
+Replace `<owner>/jianying-mcp` with the actual GitHub repository. This installs an isolated Python package and the precompiled ARM64 backend from Releases, without Rust/Cargo:
 
 ```bash
+curl -fsSL 'https://raw.githubusercontent.com/<owner>/jianying-mcp/main/scripts/install.sh' | bash -s -- --repo '<owner>/jianying-mcp'
+```
+
+The installer selects `uv tool install`, then `pipx install`, then `~/.local/share/jianying-mcp/venv` (linked into `~/.local/bin/jianying-mcp`). Ensure the selected tool directory is on `PATH`; use `--venv-dir` for an explicit environment. The script resolves the latest formal Release, falling back to the newest published prerelease when no formal release exists; `--version <tag>` pins the Python wheel and native assets to the same tag. The wheel is fetched through an HTTPS GitHub host/redirect allowlist, checked against `SHA256SUMS.txt`, and installed from a local file with networking disabled. Re-running forces Python package reinstallation; an existing valid venv is reused, and a conflicting directory is rejected without clearing it.
+
+For an existing Python installation, install the native backend separately:
+
+```bash
+jianying-mcp --install-native --repo '<owner>/jianying-mcp'
+jianying-mcp --health
+```
+
+Without `--repo`, repository detection uses `JIANYING_MCP_REPO`, then a local Git `origin`; no repository owner is built in. The default native destination is `~/Library/Application Support/jianying-mcp/bin/macos-arm64/`. Online and offline archives require an explicit SHA-256 or a matching `SHA256SUMS.txt` entry, plus `MANIFEST.json` hashes for both binaries. Decompression limits include extended tar headers. Complete native releases live under `.jianying-mcp-releases/`; one `.jianying-mcp-current` symlink atomically switches the managed pair. The receipt records the release tag, archive digest and binary hashes; only a matching intact installation is skipped, and failed verification preserves working binaries. Missing release assets or network errors provide the source-build fallback below.
+
+Install a prepared wheel and native archive entirely offline (local wheels use no dependency resolution):
+
+```bash
+bash scripts/install.sh --from-local /path/to/jianying_mcp.whl --native-archive /path/to/jianying-mcp-native-macos-arm64.tar.gz --native-sha256 <sha256> --venv-dir ~/.local/share/jianying-mcp/venv
+```
+
+For a local source directory, use `--from-local /path/to/jianying-mcp`; prepare `setuptools>=77.0` in the selected build Python environment first (the specified venv, or `python3` for tool installs). The script checks that backend and builds a temporary copy with `--no-build-isolation`, without downloads; missing build dependencies cause an actionable error. `--dry-run` only reads local state and prints the verification/install plan.
+
+Release publication requires a pushed `v` tag; manual workflow runs only build artifacts. Supported tags include `v1.0.0`, `v0.3.0b1`, `v1.0.0.dev1` and `v1.0.0-alpha.1`; alpha/beta/rc/dev tags publish as prereleases, and unsupported tag syntax is rejected.
+
+### Configure Your MCP Client
+
+These commands **preview only and never write by default**. Choose a client and add `--apply` to create a timestamped backup and atomically merge the configuration, preserving other servers and sections:
+
+```bash
+jianying-mcp --setup-client claude
+jianying-mcp --setup-client cursor
+jianying-mcp --setup-client antigravity
+jianying-mcp --setup-client codex
+jianying-mcp --setup-client claude --apply
+```
+
+Default paths: Claude `~/Library/Application Support/Claude/claude_desktop_config.json`, Cursor `~/.cursor/mcp.json`, Antigravity `~/.gemini/antigravity/mcp_config.json`, and Codex `~/.codex/config.toml`. The helper uses the installed `jianying-mcp` command without a manual `PYTHONPATH`, with `JIANYING_MCP_IDLE_SEC=10.0` and `JIANYING_MCP_ALLOW_PAID=0`. Override the executable with `--command` or choose another file with `--config-path`.
+
+### Build from Source (Developers and Offline Custom Paths)
+
+The repository contains no compiled binaries. Developers need Rust/Cargo, `git`, and the Python build backend declared in `pyproject.toml` (`setuptools>=77.0`). Native builds use `--remap-path-prefix` and write to `bin/macos-arm64/`:
+
+```bash
+cd /path/to/jianying-mcp
+python3 -m pip install --no-build-isolation --no-deps -e .
 python3 native/build_native.py
+jianying-mcp --health
 ```
 
-### Configure Your MCP Client (`mcpServers`)
-
-Use the same configuration in **Claude Desktop** (`~/Library/Application Support/Claude/claude_desktop_config.json`), **Cursor** (`.cursor/mcp.json` or `~/.cursor/mcp.json`), or **Antigravity** (`~/.gemini/antigravity/mcp_config.json`). Replace `/path/to/jianying-mcp` with your checkout path.
-
-```json
-{
-  "mcpServers": {
-    "jianying": {
-      "command": "python3",
-      "args": ["-m", "jianying_mcp"],
-      "env": {
-        "PYTHONPATH": "/path/to/jianying-mcp/src",
-        "JIANYING_MCP_IDLE_SEC": "10.0",
-        "JIANYING_MCP_ALLOW_PAID": "0"
-      }
-    }
-  }
-}
-```
-
-For **Codex**, add to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.jianying]
-command = "python3"
-args = ["-m", "jianying_mcp"]
-
-[mcp_servers.jianying.env]
-PYTHONPATH = "/path/to/jianying-mcp/src"
-JIANYING_MCP_IDLE_SEC = "10.0"
-JIANYING_MCP_ALLOW_PAID = "0"
-```
-
-### Verify / Run Standalone
-
-Check runtime readiness, then start the MCP stdio server:
-
-```bash
-PYTHONPATH=/path/to/jianying-mcp/src python3 -m jianying_mcp --health
-PYTHONPATH=/path/to/jianying-mcp/src python3 -m jianying_mcp
-```
-
-Alternatively, install in editable mode without resolving dependencies:
-
-```bash
-pip install --no-build-isolation --no-deps -e /path/to/jianying-mcp
-jianying-mcp
-```
+Source builds may fetch upstream sources; offline builds require those sources and compiler dependencies to be prepared in advance. An existing guarded binary can be selected through `JIANYING_MCP_AGENT_DESKTOP` / `PATH`, with `agent-desktop-macos-helper` alongside it. Run `jianying-mcp` to start the stdio server.
 
 ### Environment Variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `JIANYING_MCP_IDLE_SEC` | `10.0` | Required continuous keyboard/mouse silence; `0` disables the guard for unattended testing. |
+| `JIANYING_MCP_IDLE_SEC` | `10.0` | Continuous keyboard/mouse silence before input; `0` permits unattended testing. |
 | `JIANYING_MCP_ALLOW_PAID` | `0` | Blocks paid AI-credit categories and detected VIP/credit export prompts. |
-| `JIANYING_MCP_AGENT_DESKTOP` | `bin/macos-arm64/agent-desktop`, then `PATH` | Override the guarded native backend path. |
+| `JIANYING_MCP_AGENT_DESKTOP` | Auto-detected | Overrides repository `bin/macos-arm64/`, user native directory, and `PATH`; helper must be alongside it. |
+| `JIANYING_MCP_BIN_DIR` | Native directory under macOS user Application Support | Override native install and lookup directory; also set this in the MCP host after using custom `--bin-dir`. |
+| `JIANYING_MCP_REPO` | Git `origin` when available | Release repository; overridden by `--repo <owner>/jianying-mcp`. |
 | `JIANYING_MCP_FFMPEG` / `JIANYING_MCP_FFPROBE` | Auto-detected | Override the media-tool binary paths. |
 | `JIANYING_MCP_APP` | `/Applications/VideoFusion-macOS.app` | Override the Jianying Pro app bundle path. |
 
@@ -197,7 +201,7 @@ The 20 `op` values are `import_media`, `import_srt`, `import_fcpxml`, `build_fcp
 
 ## Testing
 
-Run the **157 offline unit tests** from the repository root, with warnings treated as errors:
+Run the **244 offline unit tests** from the repository root, with warnings treated as errors:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -B -W error -m unittest discover -s tests -q
