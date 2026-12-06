@@ -1137,13 +1137,23 @@ class R2InstallerRegressionTests(unittest.TestCase):
 
 
 class ShellInstallRegressionTests(unittest.TestCase):
-    def _run(self, root, args, *, stubs=(), extra=None):
+    def _run(self, root, args, *, stubs=(), extra=None, fake_uname: tuple[str, str] | None = None):
         fake_bin = root / 'fake-bin'
         fake_bin.mkdir(exist_ok=True)
         for name in ('python3', 'bash', 'git', 'uname', 'cat', 'mktemp', 'mkdir', 'ln'):
+            if name == 'uname' and fake_uname is not None:
+                continue
             actual = __import__('shutil').which(name)
             if actual and not (fake_bin / name).exists():
                 (fake_bin / name).symlink_to(actual)
+        if fake_uname is not None:
+            sysname, machine = fake_uname
+            uname = fake_bin / 'uname'
+            if uname.is_symlink():
+                uname.unlink()
+            uname.write_text('#!' + sys.executable + '\nimport sys\n'
+                             + f'print({machine!r} if sys.argv[1:] == ["-m"] else {sysname!r})\n')
+            uname.chmod(0o755)
         for name in stubs:
             stub = fake_bin / name
             stub.write_text('#!' + sys.executable + '\n' + '''import json, os, pathlib, subprocess, sys
@@ -1250,14 +1260,22 @@ else:
             wheel = minimal_wheel(root)
             archive = root / 'native.tar.gz'
             archive.write_bytes(b'CLI fixture')
-            proc = self._run(root, ['--from-local', str(wheel), '--version', 'v0.4.0b1',
-                                   '--native-archive', str(archive), '--native-sha256', '0' * 64], stubs=('uv',))
+            args = ['--from-local', str(wheel), '--version', 'v0.4.0b1',
+                    '--native-archive', str(archive), '--native-sha256', '0' * 64]
+            proc = self._run(root, args, stubs=('uv',), fake_uname=('Darwin', 'arm64'))
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             calls = (root / 'native-calls').read_text().splitlines()
             self.assertEqual(calls[:3], ['option: --install-native', 'option: --release-tag', 'option: v0.4.0b1'])
             self.assertIn('option: ' + str(archive), calls)
             script = (REPO_ROOT / 'scripts/install.sh').read_text()
             self.assertIn('version=$(cat "$temporary_source/release-tag")', script)
+            linux_root = root / 'linux'
+            linux_root.mkdir()
+            proc = self._run(linux_root, args, stubs=('uv',), fake_uname=('Linux', 'x86_64'))
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn('Native installation requires macOS Apple Silicon', proc.stdout + proc.stderr)
+            self.assertFalse((linux_root / 'calls').exists())
+            self.assertFalse((linux_root / 'native-calls').exists())
 
     def _downloader_code(self):
         script = (REPO_ROOT / 'scripts/install.sh').read_text()
@@ -1388,6 +1406,7 @@ else:
 
     def test_shell_real_source_build_or_actionable_missing_backend(self):
         import importlib.util
+        import shutil
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp).resolve()
             source = root / 'project'
@@ -1405,16 +1424,30 @@ else:
                 if spec is not None and spec.origin:
                     backend = str(pathlib.Path(spec.origin).resolve().parent.parent)
             venv = root / 'venv'
-            create = subprocess.run([sys.executable, '-B', '-m', 'venv', str(venv)], text=True, capture_output=True, timeout=60)
-            self.assertEqual(create.returncode, 0, create.stderr)
             env = dict(os.environ, HOME=str(root / 'home'), PYTHONPATH=backend,
                        PYTHONDONTWRITEBYTECODE='1', UV_CACHE_DIR=str(root / 'cache'),
                        UV_PYTHON_DOWNLOADS='never', UV_OFFLINE='1', PIP_NO_INDEX='1',
                        PIP_DISABLE_PIP_VERSION_CHECK='1')
+            create = subprocess.run([sys.executable, '-B', '-m', 'venv', str(venv)], text=True, capture_output=True, timeout=60)
+            missing_ensurepip = create.returncode != 0 and re.search(
+                r"ensurepip is (?:not available|unavailable)|no module named ['\"]?ensurepip\b",
+                create.stdout + create.stderr, re.IGNORECASE) is not None
+            if missing_ensurepip:
+                uv = shutil.which('uv')
+                # A failed ensurepip bootstrap can leave an otherwise valid venv.
+                command = ([uv, 'venv', '--python', sys.executable, '--allow-existing', str(venv)] if uv else
+                           [sys.executable, '-B', '-m', 'venv', '--without-pip', str(venv)])
+                create = subprocess.run(command, env=env, text=True, capture_output=True, timeout=60)
+            self.assertEqual(create.returncode, 0, create.stdout + create.stderr)
             probe = subprocess.run([str(venv / 'bin/python'), '-B', '-c',
                                     'import importlib.metadata, setuptools.build_meta; '
                                     'assert int(importlib.metadata.version("setuptools").split(".")[0]) >= 77'],
                                    env=env, text=True, capture_output=True, timeout=15)
+            if missing_ensurepip and probe.returncode == 0 and not uv:
+                pip = subprocess.run([str(venv / 'bin/python'), '-m', 'pip', '--version'],
+                                     env=env, text=True, capture_output=True, timeout=15)
+                if pip.returncode != 0:
+                    self.skipTest('host python venv lacks ensurepip/pip and uv is unavailable')
             proc = subprocess.run(['/bin/bash', str(REPO_ROOT / 'scripts/install.sh'),
                                    '--from-local', str(source), '--no-native', '--venv-dir', str(venv)],
                                   cwd=root, env=env, text=True, capture_output=True, timeout=120)
