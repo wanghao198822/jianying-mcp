@@ -32,71 +32,75 @@
 ### 运行前提
 
 - **Apple Silicon macOS（`arm64`）**与**剪映专业版 `11.8+`**：默认路径 `/Applications/VideoFusion-macOS.app`，Bundle ID `com.lemon.lvpro`。
-- **Python `3.10+`**：仅使用标准库，**零外部 `pip` 依赖**。可编辑安装另需 `pyproject.toml` 声明的构建后端（`setuptools>=77.0`）。
+- **Python `3.10+`**：运行时仅使用标准库，**零外部 `pip` 依赖**。
 - **`ffmpeg` 与 `ffprobe`**：通过 Homebrew 提供，或使用下表环境变量指定。
-- **macOS 辅助功能权限**：为运行 Python 的终端 / IDE / MCP 客户端授权。首次通过 `NSOpenPanel` 导入时，还可能出现一次文件夹访问授权。
-- **守卫版 `agent-desktop` 原生后端**：真机 GUI 操作需要。仓库 **100% 无预编译二进制**；装有 Rust/Cargo 与 `git` 后运行下方命令，或通过 `JIANYING_MCP_AGENT_DESKTOP` / `PATH` 指向已有守卫版程序（同目录需有 `agent-desktop-macos-helper`）。构建使用 `--remap-path-prefix`，输出至已被 Git 忽略的 `bin/macos-arm64/`。
+- **macOS 辅助功能权限**：为运行服务的终端 / IDE / MCP 客户端授权。首次导入时还可能请求文件夹访问权限。
+
+### 免编译一键安装（推荐）
+
+将 `<owner>/jianying-mcp` 替换为实际 GitHub 仓库。此命令安装隔离的 Python 包并下载 Release 中的 ARM64 原生后端，无需 Rust/Cargo：
 
 ```bash
+curl -fsSL 'https://raw.githubusercontent.com/<owner>/jianying-mcp/main/scripts/install.sh' | bash -s -- --repo '<owner>/jianying-mcp'
+```
+
+安装方式依次选择 `uv tool install`、`pipx install` 或 `~/.local/share/jianying-mcp/venv`（链接至 `~/.local/bin/jianying-mcp`）。确保相应工具目录在 `PATH` 中；可用 `--venv-dir` 自定义虚拟环境。脚本优先解析最新正式 Release，没有正式版时回退至最新已发布预发布版；指定 `--version <tag>` 可让 Python wheel 与原生包使用同一标签。wheel 经 HTTPS GitHub 精确主机与重定向白名单下载、`SHA256SUMS.txt` 校验后，作为本地文件交给工具断网安装。重复运行会强制重装 Python 包；合法 venv 直接复用，冲突目录明确拒绝且不会清空。
+
+已安装 Python 包时，可单独安装原生后端：
+
+```bash
+jianying-mcp --install-native --repo '<owner>/jianying-mcp'
+jianying-mcp --health
+```
+
+不提供 `--repo` 时，依次使用 `JIANYING_MCP_REPO` 或本地 Git `origin`，没有默认仓库账号。默认原生路径为 `~/Library/Application Support/jianying-mcp/bin/macos-arm64/`。线上及离线归档均必须有显式 SHA-256 或同目录 `SHA256SUMS.txt` 对应条目，并逐个通过 `MANIFEST.json` 中两个二进制的摘要校验。解压预算包含 tar 扩展头。完整原生版本存入 `.jianying-mcp-releases/`，通过一个 `.jianying-mcp-current` symlink 原子切换受管套系；安装回执保存标签、归档及二进制摘要，仅目标一致且文件完整时跳过。任一校验失败保留现有可用二进制。尚未发布原生包或网络不可用时会明确报错，可使用下方源码路线。
+
+完全离线安装已有 wheel 与原生包（本地包不解析依赖）：
+
+```bash
+bash scripts/install.sh --from-local /path/to/jianying_mcp.whl --native-archive /path/to/jianying-mcp-native-macos-arm64.tar.gz --native-sha256 <sha256> --venv-dir ~/.local/share/jianying-mcp/venv
+```
+
+本地源码目录使用 `--from-local /path/to/jianying-mcp`，须先在所选构建 Python 环境中准备 `setuptools>=77.0`（指定 venv，或工具安装时的 `python3`）。脚本预检后在临时副本中用 `--no-build-isolation` 离线构建，缺依赖时明确提示，不自动下载。`--dry-run` 仅只读本地状态并打印校验链及安装计划。
+
+Release 仅由推送 `v` 标签发布，手动运行工作流只构建产物。支持 `v1.0.0`、`v0.3.0b1`、`v1.0.0.dev1`、`v1.0.0-alpha.1` 等标签；alpha/beta/rc/dev 均标记预发布，不支持的标签语法会被拒绝。
+
+### 配置 MCP 客户端
+
+以下命令**默认只预览，不写文件**；选用所需客户端，加 `--apply` 才会先生成带时间戳备份，再原子合并，保留其他服务与配置节：
+
+```bash
+jianying-mcp --setup-client claude
+jianying-mcp --setup-client cursor
+jianying-mcp --setup-client antigravity
+jianying-mcp --setup-client codex
+jianying-mcp --setup-client claude --apply
+```
+
+默认配置路径为 Claude 的 `~/Library/Application Support/Claude/claude_desktop_config.json`、Cursor 的 `~/.cursor/mcp.json`、Antigravity 的 `~/.gemini/antigravity/mcp_config.json` 与 Codex 的 `~/.codex/config.toml`。助手使用安装后的 `jianying-mcp` 命令，无需手写 `PYTHONPATH`，并保持 `JIANYING_MCP_IDLE_SEC=10.0`、`JIANYING_MCP_ALLOW_PAID=0`。可用 `--command` 指定 CLI 绝对路径，或 `--config-path` 指定另一配置文件。
+
+### 从源码编译（开发者与离线自定义路径）
+
+仓库本身不含二进制。开发者需 Rust/Cargo、`git` 及 `pyproject.toml` 声明的 Python 构建后端（`setuptools>=77.0`）；原生构建使用 `--remap-path-prefix`，输出到 `bin/macos-arm64/`：
+
+```bash
+cd /path/to/jianying-mcp
+python3 -m pip install --no-build-isolation --no-deps -e .
 python3 native/build_native.py
+jianying-mcp --health
 ```
 
-### 配置 MCP 客户端（`mcpServers`）
-
-**Claude Desktop**（`~/Library/Application Support/Claude/claude_desktop_config.json`）、**Cursor**（`.cursor/mcp.json` 或 `~/.cursor/mcp.json`）及 **Antigravity**（`~/.gemini/antigravity/mcp_config.json`）共用以下配置。将 `/path/to/jianying-mcp` 替换为仓库路径。
-
-```json
-{
-  "mcpServers": {
-    "jianying": {
-      "command": "python3",
-      "args": ["-m", "jianying_mcp"],
-      "env": {
-        "PYTHONPATH": "/path/to/jianying-mcp/src",
-        "JIANYING_MCP_IDLE_SEC": "10.0",
-        "JIANYING_MCP_ALLOW_PAID": "0"
-      }
-    }
-  }
-}
-```
-
-**Codex** 使用 `~/.codex/config.toml`：
-
-```toml
-[mcp_servers.jianying]
-command = "python3"
-args = ["-m", "jianying_mcp"]
-
-[mcp_servers.jianying.env]
-PYTHONPATH = "/path/to/jianying-mcp/src"
-JIANYING_MCP_IDLE_SEC = "10.0"
-JIANYING_MCP_ALLOW_PAID = "0"
-```
-
-### 体检与独立运行
-
-先检查环境，再启动 MCP stdio 服务端：
-
-```bash
-PYTHONPATH=/path/to/jianying-mcp/src python3 -m jianying_mcp --health
-PYTHONPATH=/path/to/jianying-mcp/src python3 -m jianying_mcp
-```
-
-也可采用不解析依赖的可编辑安装：
-
-```bash
-pip install --no-build-isolation --no-deps -e /path/to/jianying-mcp
-jianying-mcp
-```
+源码构建可能需要获取上游源码；离线环境须预先准备上游源码与编译依赖。已有守卫版二进制可通过 `JIANYING_MCP_AGENT_DESKTOP` / `PATH` 接入，同目录必须有 `agent-desktop-macos-helper`。启动 stdio 服务用 `jianying-mcp`。
 
 ### 环境变量
 
 | 变量 | 默认值 | 用途 |
 |---|---|---|
-| `JIANYING_MCP_IDLE_SEC` | `10.0` | 操作前所需连续键鼠静默秒数；`0` 可为无人值守测试关闭守卫。 |
+| `JIANYING_MCP_IDLE_SEC` | `10.0` | 操作前连续键鼠静默秒数；`0` 可用于无人值守测试。 |
 | `JIANYING_MCP_ALLOW_PAID` | `0` | 拦截付费 AI 积分分类与检出的 VIP/积分导出提示。 |
-| `JIANYING_MCP_AGENT_DESKTOP` | `bin/macos-arm64/agent-desktop`，再查 `PATH` | 自定义守卫版原生后端路径。 |
+| `JIANYING_MCP_AGENT_DESKTOP` | 自动探测 | 优先于仓库 `bin/macos-arm64/`、用户安装目录和 `PATH`；helper 必须在同目录。 |
+| `JIANYING_MCP_BIN_DIR` | macOS 用户 Application Support 下的原生目录 | 自定义原生安装与查找目录；自定义 `--bin-dir` 后须让 MCP 宿主也使用此变量。 |
+| `JIANYING_MCP_REPO` | Git `origin`（可用时） | Release 下载仓库；可用 `--repo <owner>/jianying-mcp` 覆盖。 |
 | `JIANYING_MCP_FFMPEG` / `JIANYING_MCP_FFPROBE` | 自动探测 | 自定义音视频工具路径。 |
 | `JIANYING_MCP_APP` | `/Applications/VideoFusion-macOS.app` | 自定义剪映应用路径。 |
 
@@ -208,7 +212,7 @@ jianying-mcp
 
 ## 离线测试
 
-在仓库根目录运行 **157 项离线单元测试**，将警告视为错误：
+在仓库根目录运行 **244 项离线单元测试**，将警告视为错误：
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -B -W error -m unittest discover -s tests -q

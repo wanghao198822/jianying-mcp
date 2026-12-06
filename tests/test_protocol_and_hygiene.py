@@ -261,7 +261,17 @@ class HygieneAndPackagingTests(unittest.TestCase):
         self.assertIn("Apache License", apache_txt)
         self.assertIn("Version 2.0, January 2004", apache_txt)
         self.assertIn("Copyright [yyyy] [name of copyright owner]", apache_txt)
-        self.assertNotIn("Yagiz Nizipli", apache_txt)
+        # The upstream license stays an unpersonalized Apache template. Check all
+        # declaration lines, so any concrete owner/year is rejected without naming
+        # an individual. Native patches retain deletion-side upstream context.
+        declarations = re.findall(
+            r"(?im)^\s*(?:copyright\b(?!\s+(?:notice|license)\b)|©)[^\r\n]*$",
+            apache_txt,
+        )
+        self.assertEqual(
+            [line.strip() for line in declarations],
+            ["Copyright [yyyy] [name of copyright owner]"],
+        )
         self.assertTrue(notice.is_file())
         notice_txt = notice.read_text(encoding="utf-8")
         self.assertIn("Mozilla Public License", notice_txt)
@@ -399,7 +409,8 @@ class OpenSourceInfrastructureTests(unittest.TestCase):
         self.assertIn("python-version: ${{ matrix.python-version }}", linux)
         self.assertIn(self.TEST_COMMAND + " -v", linux)
         macos = self.workflow_job("macos-arm64-smoke")
-        self.assertIn("runs-on: macos-15", macos)
+        self.assertRegex(macos, r"(?m)^\s*runs-on:\s*macos-15\s*$")
+        self.assertNotIn("macos-14", workflow)
         self.assertIn('python-version: "3.12"', macos)
         self.assertIn(self.TEST_COMMAND + " -q", macos)
         for job in (linux, macos, self.workflow_job("package-and-install")):

@@ -1,4 +1,4 @@
-include LICENSE NOTICE DISCLAIMER.md CONTRIBUTING.md README.md README.zh-CN.md pyproject.toml CHANGELOG.md
+include LICENSE NOTICE DISCLAIMER.md CONTRIBUTING.md README.md README.zh-CN.md pyproject.toml CHANGELOG.md scripts/install.sh
 recursive-include docs *.md
 recursive-include assets *.png *.md
 include native/LICENSE-APACHE-2.0 native/build_native.py native/*.patch
